@@ -1,0 +1,117 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner() {
+      return signedIn()
+        && request.auth.token.email.lower() == 'nakshathrabeverages@gmail.com';
+    }
+
+    function hasPageAccess(pageId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/user_access/$(request.auth.token.email.lower()))
+        && get(/databases/$(database)/documents/user_access/$(request.auth.token.email.lower())).data.status == 'active'
+        && pageId in get(/databases/$(database)/documents/user_access/$(request.auth.token.email.lower())).data.allowedPages;
+    }
+
+    function canReadSheet(sheetId) {
+      return isOwner()
+        || ((sheetId == 'salary_attendance') && (hasPageAccess('attendance') || hasPageAccess('salary')))
+        || ((sheetId == 'attendance' || sheetId == 'salary') && hasPageAccess(sheetId))
+        || hasPageAccess(sheetId)
+        || (hasPageAccess('Satistics')
+          && sheetId in ['production', 'sales', 'material_usage', 'rawmaterial_stock', 'product_master', 'transport'])
+        || (hasPageAccess('Day_status')
+          && sheetId in ['product_master', 'sales', 'production', 'rawmaterial_stock', 'material_purchase', 'material_usage', 'old_credits', 'customer_master', 'expenses'])
+        || (hasPageAccess('credits')
+          && sheetId in ['customer_master', 'sales', 'old_credits'])
+        || (hasPageAccess('product_master') && sheetId in ['sales', 'production'])
+        || (hasPageAccess('rawmaterial_stock') && sheetId in ['material_purchase', 'material_usage'])
+        || (hasPageAccess('material_purchase') && sheetId in ['rawmaterial_stock', 'expenses'])
+        || (hasPageAccess('material_usage') && sheetId == 'rawmaterial_stock')
+        || (hasPageAccess('sales') && sheetId in ['product_master', 'customer_master', 'transport', 'expenses'])
+        || (hasPageAccess('production') && sheetId == 'product_master')
+        || (hasPageAccess('transport') && sheetId in ['sales', 'expenses'])
+        || (hasPageAccess('expenses') && sheetId == 'expensetype_master')
+        || (hasPageAccess('old_credits') && sheetId == 'customer_master');
+    }
+
+    function canWriteSheet(sheetId) {
+      return isOwner()
+        || ((sheetId == 'salary_attendance') && (hasPageAccess('attendance') || hasPageAccess('salary')))
+        || ((sheetId == 'attendance' || sheetId == 'salary') && hasPageAccess(sheetId))
+        || hasPageAccess(sheetId)
+        || (hasPageAccess('credits') && sheetId in ['sales', 'old_credits'])
+        || (hasPageAccess('sales') && sheetId in ['transport', 'expenses'])
+        || (hasPageAccess('material_purchase') && sheetId in ['expenses', 'rawmaterial_stock'])
+        || (hasPageAccess('material_usage') && sheetId == 'rawmaterial_stock')
+        || (hasPageAccess('transport') && sheetId == 'expenses');
+    }
+
+    function freezeDate(sheetId) {
+      return exists(/databases/$(database)/documents/app_settings/register_freezes)
+        && get(/databases/$(database)/documents/app_settings/register_freezes).data.freezeDates is map
+        && sheetId in get(/databases/$(database)/documents/app_settings/register_freezes).data.freezeDates
+        ? get(/databases/$(database)/documents/app_settings/register_freezes).data.freezeDates[sheetId]
+        : '';
+    }
+
+    function rowIsFrozen(sheetId, recordDate) {
+      return !isOwner()
+        && freezeDate(sheetId) != ''
+        && (!(recordDate is string) || recordDate == '' || recordDate <= freezeDate(sheetId));
+    }
+
+    match /user_access/{email} {
+      allow get: if isOwner() || (signedIn() && request.auth.token.email.lower() == email);
+      allow list: if isOwner();
+      allow create, delete: if isOwner();
+      allow update: if isOwner()
+        || (signedIn()
+          && request.auth.token.email.lower() == email
+          && resource.data.status == 'active'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['passwordSetupComplete'])
+          && request.resource.data.passwordSetupComplete == true);
+    }
+
+    match /app_settings/{document=**} {
+      allow read, write: if isOwner();
+    }
+
+    match /sheets/{sheetId} {
+      allow read: if canReadSheet(sheetId)
+        || (sheetId == 'expenses' && (hasPageAccess('salary_attendance') || hasPageAccess('attendance') || hasPageAccess('salary')));
+      allow write: if canWriteSheet(sheetId);
+
+      match /rows/{rowId} {
+        allow read: if canReadSheet(sheetId);
+        allow create: if (canWriteSheet(sheetId)
+          || (sheetId == 'expenses'
+            && hasPageAccess('salary_attendance')
+            && request.resource.data.sourcePayrollId == rowId
+            && request.resource.data.sourcePayrollMonth is string))
+          && !rowIsFrozen(sheetId, request.resource.data.recordDate);
+        allow update: if (canWriteSheet(sheetId)
+          || (sheetId == 'expenses'
+            && hasPageAccess('salary_attendance')
+            && request.resource.data.sourcePayrollId == rowId
+            && request.resource.data.sourcePayrollMonth is string))
+          && !rowIsFrozen(sheetId, request.resource.data.recordDate);
+        allow delete: if (canWriteSheet(sheetId)
+          || (sheetId == 'expenses'
+            && hasPageAccess('salary_attendance')
+            && resource.data.sourcePayrollId == rowId
+            && resource.data.sourcePayrollMonth is string))
+          && !rowIsFrozen(sheetId, resource.data.recordDate);
+      }
+
+      match /{nestedDocument=**} {
+        allow read: if canReadSheet(sheetId);
+        allow write: if canWriteSheet(sheetId);
+      }
+    }
+  }
+}

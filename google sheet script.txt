@@ -1,0 +1,99 @@
+const PURCHASE_SHEET = 'material_purchase';
+const EXPENSE_SHEET  = 'expenses';
+
+// Run this once (and again after any script update) to switch on the triggers
+function setup() {
+  ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
+  const ss = SpreadsheetApp.getActive();
+  ScriptApp.newTrigger('onPurchaseEdit').forSpreadsheet(ss).onEdit().create();
+  ScriptApp.newTrigger('onPurchaseChange').forSpreadsheet(ss).onChange().create();
+}
+
+// Runs when you type or paste in material_purchase
+function onPurchaseEdit(e) {
+  if (!e || !e.range) return;
+  const sh = e.range.getSheet();
+  if (sh.getName() !== PURCHASE_SHEET) return;
+  const first = Math.max(e.range.getRow(), 2);
+  const last = e.range.getLastRow();
+  const lock = LockService.getDocumentLock();
+  lock.waitLock(20000);
+  try {
+    for (let r = first; r <= last; r++) syncRow_(sh, r);
+    reconcileExpenses_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Runs when a row is deleted
+function onPurchaseChange(e) {
+  if (!e || e.changeType !== 'REMOVE_ROW') return;
+  const lock = LockService.getDocumentLock();
+  lock.waitLock(20000);
+  try {
+    reconcileExpenses_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function findExpense_(exp, poNo) {
+  return exp.getRange('F:F').createTextFinder('Purchase order ' + poNo).matchEntireCell(true).findNext();
+}
+
+function syncRow_(sh, r) {
+  // A Date, B Material, C Category, D Quantity, E Supplier, F PO_VALUE, G PAID_AMOUNT,
+  // H Delivery Status, I PO_NUMBER, J PO_SUMMARY (not used by this script)
+  const [date, material, category, , supplier, poValue, paid, , poNoRaw] = sh.getRange(r, 1, 1, 9).getValues()[0];
+  const exp = sh.getParent().getSheetByName(EXPENSE_SHEET);
+  const amount = Number(paid) || 0;
+  const vendor = String(supplier).trim();
+  let id = String(poNoRaw).trim();
+
+  // New purchase order: create the PO number
+  // Format: PO_<first 3 letters of supplier>_<material>_<category>_<DDMMYYYY>
+  if (!id) {
+    if (!date || !material || !category || !vendor || !(Number(poValue) > 0)) return;
+    const base = 'PO_' + vendor.substring(0, 3) + '_' + String(material).trim() + '_' + String(category).trim()
+               + '_' + Utilities.formatDate(new Date(date), Session.getScriptTimeZone(), 'ddMMyyyy');
+    const lastRow = sh.getLastRow();
+    const used = lastRow > 1 ? sh.getRange(2, 9, lastRow - 1, 1).getValues().flat().map(String) : [];
+    id = base;
+    let n = 2;
+    while (used.includes(id)) id = base + '-' + (n++);
+    sh.getRange(r, 9).setValue(id);
+  }
+
+  const hit = findExpense_(exp, id);
+  if (!hit) {
+    // No expense yet: create it only once something has been paid
+    if (amount > 0) exp.appendRow([date, 'rawmaterial', material, vendor, amount, 'Purchase order ' + id, new Date()]);
+    return;
+  }
+  if (amount <= 0) {
+    // Nothing paid (any more): remove the expense
+    exp.deleteRow(hit.getRow());
+    return;
+  }
+  // Keep the expense in line with the purchase row
+  exp.getRange(hit.getRow(), 1, 1, 7).setValues([[date, 'rawmaterial', material, vendor, amount, 'Purchase order ' + id, new Date()]]);
+}
+
+// Deletes expense records whose purchase order no longer exists in material_purchase
+function reconcileExpenses_() {
+  const ss = SpreadsheetApp.getActive();
+  const pur = ss.getSheetByName(PURCHASE_SHEET);
+  const exp = ss.getSheetByName(EXPENSE_SHEET);
+  const pLast = pur.getLastRow();
+  const live = new Set(
+    pLast > 1 ? pur.getRange(2, 9, pLast - 1, 1).getValues().flat().map(v => String(v).trim()).filter(String) : []
+  );
+  const eLast = exp.getLastRow();
+  if (eLast < 2) return;
+  const remarks = exp.getRange(2, 6, eLast - 1, 1).getValues().flat();
+  for (let i = remarks.length - 1; i >= 0; i--) {
+    const m = /^Purchase order (.+)$/.exec(String(remarks[i]));
+    if (m && !live.has(m[1])) exp.deleteRow(i + 2);
+  }
+}
