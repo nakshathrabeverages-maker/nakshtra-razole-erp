@@ -73,6 +73,12 @@ import {
   sortSalesByDate,
 } from "./sales.js";
 import {
+  buildSalesInvoices,
+  filterSalesInvoices,
+  formatInvoiceDate,
+  formatInvoiceNumber,
+} from "./invoice.js";
+import {
   calculateTransportStatus,
   sequentialTransportSerials,
   transportExpenseAmount,
@@ -3871,6 +3877,7 @@ async function openSheet(sheetId) {
           </div>` : ""}
           ${sheetId === "credits" ? '<label class="active-credit-filter"><input id="active-credit-filter" type="checkbox" checked><span>Active credits only</span></label>' : ""}
           <label class="search-box"><span>⌕</span><input id="table-search" type="search" placeholder="Search this register…" autocomplete="off"></label>
+          ${sheetId === "sales" ? '<button id="generate-sales-invoice" class="button button-secondary" type="button">Generate invoice</button>' : ""}
           ${CSV_EXPORT_SHEET_IDS.has(sheetId) ? '<button id="export-csv" class="button button-secondary" type="button">↓ Export CSV</button>' : ""}
         </div>
       </div>
@@ -3915,6 +3922,7 @@ async function openSheet(sheetId) {
       state.page = 0;
       renderTable();
     });
+    document.querySelector("#generate-sales-invoice")?.addEventListener("click", openSalesInvoicePicker);
   }
   try {
     if (["salary_attendance", "attendance", "salary"].includes(sheetId)) {
@@ -4001,6 +4009,152 @@ async function openSheet(sheetId) {
     }
     showToast(`Could not open register: ${error.message}`, true);
   }
+}
+
+function openSalesInvoicePicker() {
+  if (state.sheetId !== "sales") return;
+  let invoices;
+  try {
+    invoices = buildSalesInvoices(state.headers, state.rows);
+  } catch (error) {
+    showToast(`Could not prepare sales invoices: ${error.message}`, true);
+    return;
+  }
+  const invoiceIndexes = new Map(invoices.map((invoice, index) => [invoice.saleId, index]));
+
+  const backdrop = document.createElement("div");
+  backdrop.id = "sales-invoice-backdrop";
+  backdrop.className = "modal-backdrop sales-invoice-backdrop";
+  const originalTitle = document.title;
+  let searchTerm = "";
+  let selectedDate = "";
+
+  const close = () => {
+    backdrop.remove();
+    document.body.classList.remove("printing-sales-invoice");
+    document.title = originalTitle;
+  };
+
+  const renderPicker = () => {
+    const matches = filterSalesInvoices(invoices, { date: selectedDate, search: searchTerm })
+      .map((invoice) => ({ invoice, index: invoiceIndexes.get(invoice.saleId) }));
+    const emptyMessage = !invoices.length
+      ? "No sales are available to invoice."
+      : selectedDate
+        ? `No sales match ${formatInvoiceDate(selectedDate)}${searchTerm ? " and the current search." : "."}`
+        : "No sales match this search.";
+    backdrop.innerHTML = `
+      <section class="sales-invoice-dialog invoice-picker-dialog" role="dialog" aria-modal="true" aria-labelledby="sales-invoice-picker-title">
+        <header class="sales-invoice-dialog-header">
+          <div><p class="eyebrow">SALES REGISTER</p><h2 id="sales-invoice-picker-title">Select a sale</h2><p>Each invoice includes all product rows with the same Sale ID.</p></div>
+          <button class="icon-button" type="button" data-close-sales-invoice aria-label="Close invoice selection">×</button>
+        </header>
+        <div class="sales-invoice-picker-tools">
+          <label class="search-box"><span>⌕</span><input type="search" id="sales-invoice-search" placeholder="Search customer, product or Sale ID…" value="${escapeHtml(searchTerm)}" autocomplete="off"></label>
+          <label class="sales-invoice-date-filter">Sale date<input type="date" id="sales-invoice-date" value="${escapeHtml(selectedDate)}"></label>
+          <button class="text-button" type="button" data-clear-invoice-date>All dates</button>
+          <span>${matches.length.toLocaleString("en-IN")} ${matches.length === 1 ? "sale" : "sales"}</span>
+        </div>
+        <div class="sales-invoice-picker-table-wrap">
+          <table class="sales-invoice-picker-table">
+            <thead><tr><th>Date</th><th>Sale ID</th><th>Customer</th><th>Products</th><th class="numeric-cell">Total value</th><th></th></tr></thead>
+            <tbody>${matches.length ? matches.map(({ invoice, index }) => `
+              <tr>
+                <td>${escapeHtml(formatInvoiceDate(invoice.saleDate))}</td>
+                <td class="invoice-picker-sale-id">${escapeHtml(formatInvoiceNumber(invoice.saleId))}</td>
+                <td>${escapeHtml(invoice.customer)}</td>
+                <td>${invoice.items.map((item) => escapeHtml(item.product)).join(", ")}</td>
+                <td class="numeric-cell">${escapeHtml(money(invoice.total))}</td>
+                <td><button class="button button-secondary" type="button" data-select-invoice="${index}">Select</button></td>
+              </tr>`).join("") : `<tr><td colspan="6" class="invoice-picker-empty">${escapeHtml(emptyMessage)}</td></tr>`}</tbody>
+          </table>
+        </div>
+      </section>`;
+    backdrop.querySelector("#sales-invoice-search").addEventListener("input", (event) => {
+      searchTerm = event.target.value;
+      renderPicker();
+      const search = backdrop.querySelector("#sales-invoice-search");
+      search.focus();
+      search.setSelectionRange(search.value.length, search.value.length);
+    });
+    backdrop.querySelector("#sales-invoice-date").addEventListener("change", (event) => {
+      selectedDate = event.target.value;
+      renderPicker();
+    });
+  };
+
+  const renderInvoiceCopy = (invoice, copyLabel) => `
+    <article class="sales-invoice-copy">
+      <header class="sales-invoice-brand">
+        <div><h1>Nakshatra Beverages</h1><p>Thatipaka, Palagummi, Razole</p><p>Phone: 9121275587 · Email: nakshathrabeverages@gmail.com</p></div>
+        <span>${escapeHtml(copyLabel)}</span>
+      </header>
+      <div class="sales-invoice-document-title"><strong>SALES INVOICE</strong><span>Invoice No. <b>${escapeHtml(formatInvoiceNumber(invoice.saleId))}</b></span></div>
+      <div class="sales-invoice-parties">
+        <div><span>Customer</span><strong>${escapeHtml(invoice.customer)}</strong></div>
+        <div><span>Invoice date</span><strong>${escapeHtml(formatInvoiceDate(invoice.saleDate))}</strong></div>
+      </div>
+      <table class="sales-invoice-items">
+        <thead><tr><th>#</th><th>Product</th><th class="numeric-cell">Qty / Cases</th><th class="numeric-cell">Price / Case</th><th class="numeric-cell">Amount</th></tr></thead>
+        <tbody>${invoice.items.map((item, index) => `
+          <tr><td>${index + 1}</td><td>${escapeHtml(item.product)}</td><td class="numeric-cell">${escapeHtml(Number(item.quantity).toLocaleString("en-IN", { maximumFractionDigits: 3 }))}</td><td class="numeric-cell">${escapeHtml(money(item.pricePerCase))}</td><td class="numeric-cell">${escapeHtml(money(item.total))}</td></tr>
+        `).join("")}</tbody>
+      </table>
+      <section class="sales-invoice-totals" aria-label="Invoice totals">
+        <div><span>Total value</span><strong>${escapeHtml(money(invoice.total))}</strong></div>
+        <div><span>Paid</span><strong>${escapeHtml(money(invoice.paid))}</strong></div>
+        <div class="sales-invoice-balance"><span>Balance due</span><strong>${escapeHtml(money(invoice.remaining))}</strong></div>
+      </section>
+      <footer class="sales-invoice-footer"><span>Thank you for your business.</span><span class="invoice-signature">Authorized signatory</span></footer>
+    </article>`;
+
+  const renderPreview = (invoice) => {
+    const safeId = invoice.saleId.replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "");
+    document.title = `Invoice-${safeId || "Sales"}`;
+    document.body.classList.add("printing-sales-invoice");
+    backdrop.innerHTML = `
+      <section class="sales-invoice-dialog invoice-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="sales-invoice-preview-title">
+        <header class="invoice-preview-toolbar">
+          <button class="button button-secondary" type="button" data-back-to-sales-invoices>← All sales</button>
+          <h2 id="sales-invoice-preview-title">A4 invoice · two copies</h2>
+          <div><button class="button button-secondary" type="button" data-close-sales-invoice>Close</button><button class="button button-primary" type="button" data-print-sales-invoice>Print / Save PDF</button></div>
+        </header>
+        <div class="invoice-preview-stage">
+          <main class="invoice-print-page">
+            ${renderInvoiceCopy(invoice, "CUSTOMER COPY")}
+            <div class="invoice-cut-separator" aria-label="Cut along dotted line"><span>✂</span><span></span><small>Cut here</small><span></span></div>
+            ${renderInvoiceCopy(invoice, "PLANT COPY")}
+          </main>
+        </div>
+      </section>`;
+  };
+
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) {
+      close();
+      return;
+    }
+    const button = event.target.closest("button");
+    if (!button) return;
+    if (button.hasAttribute("data-close-sales-invoice")) {
+      close();
+    } else if (button.hasAttribute("data-clear-invoice-date")) {
+      selectedDate = "";
+      renderPicker();
+    } else if (button.hasAttribute("data-back-to-sales-invoices")) {
+      document.body.classList.remove("printing-sales-invoice");
+      document.title = originalTitle;
+      renderPicker();
+    } else if (button.hasAttribute("data-print-sales-invoice")) {
+      window.print();
+    } else if (button.dataset.selectInvoice !== undefined) {
+      const invoice = invoices[Number(button.dataset.selectInvoice)];
+      if (invoice) renderPreview(invoice);
+    }
+  });
+
+  document.body.append(backdrop);
+  renderPicker();
 }
 
 function stopSheetListener() {
