@@ -866,7 +866,7 @@ async function showUserManagement() {
   document.querySelector("#add-row-button").hidden = true;
   document.querySelector("#page-content").innerHTML = `
     <div class="page-heading"><div><p class="eyebrow">ADMINISTRATION</p><h1>User Management</h1><p class="muted">Invite staff and control which registers they can access.</p></div><button id="add-user-button" class="button button-primary" type="button">＋ Add user</button></div>
-    <section class="panel user-management-panel"><div class="user-management-heading"><div><h2>Team access</h2><p>Invited users receive an email sign-in link and set their own password.</p></div><button id="reload-users" class="button button-secondary" type="button">Refresh</button></div><div id="managed-users-content" class="user-management-content"><div class="table-loading"><span class="spinner"></span>Loading users…</div></div></section>`;
+    <section class="panel user-management-panel"><div class="user-management-heading"><div><h2>Team access</h2><p>Invited users receive an email sign-in link and set their own password. Start <code>npm run auth-link-helper</code> to enable Copy link without sending email.</p></div><button id="reload-users" class="button button-secondary" type="button">Refresh</button></div><div id="managed-users-content" class="user-management-content"><div class="table-loading"><span class="spinner"></span>Loading users…</div></div></section>`;
   document.querySelector("#add-user-button").addEventListener("click", () => openUserEditor());
   document.querySelector("#reload-users").addEventListener("click", refreshManagedUsers);
   await refreshManagedUsers();
@@ -905,7 +905,7 @@ function renderManagedUsers(users) {
         .map((page) => page === "dashboard"
           ? "Legacy dashboard (inactive)"
           : USER_MANAGEABLE_PAGES.find((item) => item.id === page)?.label ?? page);
-      return `<tr><td class="user-email-cell">${escapeHtml(user.email)}</td><td>${pageLabels.length ? pageLabels.map((label) => `<span class="user-access-chip">${escapeHtml(label)}</span>`).join("") : '<span class="user-no-pages">Home only</span>'}</td><td><span class="user-status ${user.status === "active" ? "active" : "inactive"}">${user.status === "active" ? "Active" : "Inactive"}</span></td><td class="user-actions"><button class="text-button" type="button" data-edit-user="${escapeHtml(user.email)}">Edit access</button>${user.status === "active" ? `<button class="text-button" type="button" data-resend-invite="${escapeHtml(user.email)}">Send sign-in link</button><button class="text-button" type="button" data-toggle-user="${escapeHtml(user.email)}">Deactivate</button>` : `<button class="text-button" type="button" data-toggle-user="${escapeHtml(user.email)}">Reactivate</button>`}<button class="text-button user-delete-button" type="button" data-delete-user="${escapeHtml(user.email)}">Remove</button></td></tr>`;
+      return `<tr><td class="user-email-cell">${escapeHtml(user.email)}</td><td>${pageLabels.length ? pageLabels.map((label) => `<span class="user-access-chip">${escapeHtml(label)}</span>`).join("") : '<span class="user-no-pages">Home only</span>'}</td><td><span class="user-status ${user.status === "active" ? "active" : "inactive"}">${user.status === "active" ? "Active" : "Inactive"}</span></td><td class="user-actions"><button class="text-button" type="button" data-edit-user="${escapeHtml(user.email)}">Edit access</button>${user.status === "active" ? `<button class="text-button" type="button" data-resend-invite="${escapeHtml(user.email)}">Send sign-in link</button><button class="text-button" type="button" data-copy-user-link="${escapeHtml(user.email)}">Copy link</button><button class="text-button" type="button" data-toggle-user="${escapeHtml(user.email)}">Deactivate</button>` : `<button class="text-button" type="button" data-toggle-user="${escapeHtml(user.email)}">Reactivate</button>`}<button class="text-button user-delete-button" type="button" data-delete-user="${escapeHtml(user.email)}">Remove</button></td></tr>`;
     }).join("")}</tbody></table></div>`
     : `<div class="user-management-empty"><span class="empty-icon">♙</span><h3>No invited users yet</h3><p>Add an email address to send a secure sign-in link and choose page access.</p><button class="button button-primary" type="button" id="empty-add-user">＋ Add first user</button></div>`;
   container.querySelector("#empty-add-user")?.addEventListener("click", () => openUserEditor());
@@ -914,6 +914,12 @@ function renderManagedUsers(users) {
   );
   container.querySelectorAll("[data-resend-invite]").forEach((button) =>
     button.addEventListener("click", () => sendUserSetupLink(users.find((user) => user.email === button.dataset.resendInvite))),
+  );
+  container.querySelectorAll("[data-copy-user-link]").forEach((button) =>
+    button.addEventListener("click", () => copyUserActionLink(
+      users.find((user) => user.email === button.dataset.copyUserLink),
+      button,
+    )),
   );
   container.querySelectorAll("[data-toggle-user]").forEach((button) =>
     button.addEventListener("click", () => toggleManagedUser(users.find((user) => user.email === button.dataset.toggleUser), button),
@@ -983,7 +989,7 @@ function openUserEditor(user = null) {
         }
         backdrop.remove();
         if (emailError) {
-          showToast(`Invitation saved, but Firebase could not send the email link: ${emailError}. Use Send sign-in link to retry.`, true);
+          showToast(`Invitation saved, but Firebase could not send the email link: ${emailError}. Use Copy link to copy it without sending email.`, true);
         } else {
           showToast(`Sign-in link sent to ${email}.`);
         }
@@ -1003,6 +1009,41 @@ async function sendUserSetupLink(user) {
     showToast(`Sign-in link sent to ${user.email}.`);
   } catch (error) {
     showToast(`Could not send the sign-in link: ${error.message}`, true);
+  }
+}
+
+async function copyUserActionLink(user, button) {
+  if (!state.isOwner || !user?.email || user.status !== "active") return;
+  button.disabled = true;
+  try {
+    if (!auth.currentUser) throw new Error("Sign in as the owner and retry.");
+    const idToken = await getIdToken(auth.currentUser);
+    let response;
+    try {
+      response = await fetch("http://127.0.0.1:38761/api/copy-auth-link", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          email: user.email,
+          type: user.passwordSetupComplete ? "reset" : "setup",
+        }),
+      });
+    } catch {
+      throw new Error("The local link helper is not reachable. Start `npm run auth-link-helper` in the project folder and retry.");
+    }
+    const result = await response.json();
+    if (!response.ok || result.copied !== true) {
+      throw new Error(result.error ?? `The local helper returned status ${response.status}.`);
+    }
+    const linkType = result.type === "reset" ? "Password reset link" : "Setup link";
+    showToast(`${linkType} copied for ${user.email}. No email was sent.`);
+  } catch (error) {
+    showToast(`Could not copy the link: ${error.message}`, true);
+  } finally {
+    button.disabled = false;
   }
 }
 

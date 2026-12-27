@@ -4,7 +4,7 @@ import { applicationDefault, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { copyToClipboard } from "./clipboard.js";
-import { validateLinkUserAccess } from "./auth-link-policy.js";
+import { generateAuthActionLink } from "./auth-link-service.js";
 
 const defaultProjectId = process.env.GOOGLE_CLOUD_PROJECT
   || process.env.GCLOUD_PROJECT
@@ -57,41 +57,17 @@ async function promptMissingOptions(options) {
 }
 
 async function generateLink({ email: rawEmail, type, project }) {
-  const email = rawEmail.trim().toLowerCase();
-  if (!email || !email.includes("@") || /\s/.test(email) || /[\\/]/.test(email)) {
-    throw new Error("Enter a valid staff email address.");
-  }
-  if (!["reset", "setup"].includes(type)) {
-    throw new Error("Choose reset or setup for the link type.");
-  }
-
   const app = initializeApp({
     credential: applicationDefault(),
     projectId: project,
   });
-  const access = await getFirestore(app).doc(`user_access/${email}`).get();
-  validateLinkUserAccess({
-    email,
+  return generateAuthActionLink({
+    email: rawEmail,
     type,
-    userAccess: access.exists ? access.data() : null,
+    project,
+    auth: getAuth(app),
+    firestore: getFirestore(app),
   });
-  const appUrl = `https://${project}.web.app/#/home`;
-
-  const auth = getAuth(app);
-  if (type === "reset") {
-    try {
-      await auth.getUserByEmail(email);
-    } catch (error) {
-      if (error.code === "auth/user-not-found") {
-        throw new Error("No Firebase Auth account exists yet; use a setup link for this invite.");
-      }
-      throw error;
-    }
-  }
-  const link = type === "reset"
-    ? await auth.generatePasswordResetLink(email, { url: appUrl })
-    : await auth.generateSignInWithEmailLink(email, { url: appUrl, handleCodeInApp: true });
-  return link;
 }
 
 try {

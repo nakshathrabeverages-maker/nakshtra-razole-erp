@@ -8,7 +8,8 @@
     "build": "vite build",
     "test": "node --test",
     "preview": "vite preview",
-    "auth-link": "node scripts/generate-auth-link.js"
+    "auth-link": "node scripts/generate-auth-link.js",
+    "auth-link-helper": "node scripts/auth-link-helper.js"
   },
   "dependencies": {
     "firebase": "^13.5.1",
