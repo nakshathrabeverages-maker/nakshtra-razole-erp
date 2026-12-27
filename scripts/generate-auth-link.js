@@ -3,6 +3,7 @@ import { stdin, stdout } from "node:process";
 import { applicationDefault, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
+import { copyToClipboard } from "./clipboard.js";
 import { validateLinkUserAccess } from "./auth-link-policy.js";
 
 const defaultProjectId = process.env.GOOGLE_CLOUD_PROJECT
@@ -102,7 +103,13 @@ try {
     const link = await generateLink(input);
     console.log(`\nGenerated ${input.type} link for ${input.email.trim().toLowerCase()} (no email sent):\n`);
     console.log(link);
-    console.log("\nTreat this one-use link as a secret and share it only with the intended user.");
+    const clipboard = copyToClipboard(link);
+    if (clipboard.copied) {
+      console.log("\nLink copied to clipboard. Paste it into WhatsApp, SMS, or another private channel.");
+    } else {
+      console.log(`\nCould not copy automatically: ${clipboard.reason} Copy the link above manually.`);
+    }
+    console.log("Treat this one-use link as a secret and share it only with the intended user.");
   }
 } catch (error) {
   console.error(`Could not generate the link: ${error.message}`);
