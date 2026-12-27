@@ -10,6 +10,12 @@ service cloud.firestore {
         && request.auth.token.email.lower() == 'nakshathrabeverages@gmail.com';
     }
 
+    function ownsAccessRecord(email) {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == email;
+    }
+
     function hasPageAccess(pageId) {
       return signedIn()
         && exists(/databases/$(database)/documents/user_access/$(request.auth.token.email.lower()))
@@ -68,7 +74,7 @@ service cloud.firestore {
     }
 
     match /user_access/{email} {
-      allow get: if isOwner() || (signedIn() && request.auth.token.email.lower() == email);
+      allow get: if isOwner() || ownsAccessRecord(email);
       allow list: if isOwner();
       allow create, delete: if isOwner();
       allow update: if isOwner()

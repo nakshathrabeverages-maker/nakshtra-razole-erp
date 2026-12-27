@@ -1,6 +1,7 @@
 import { initializeApp } from "firebase/app";
 import {
   createUserWithEmailAndPassword,
+  deleteUser,
   getAuth,
   getIdToken,
   isSignInWithEmailLink,
@@ -13,6 +14,10 @@ import {
   signOut,
   updatePassword,
 } from "firebase/auth";
+import {
+  validateActiveRegistrationInvite,
+  validateSignupPassword,
+} from "./auth-registration.js";
 import {
   addDoc,
   collection,
@@ -285,6 +290,8 @@ function inviteActionSettings() {
   };
 }
 
+const pendingPasswordSignupKey = "pendingPasswordSignupEmail";
+
 async function sendInviteSignInLink(email) {
   await sendSignInLinkToEmail(auth, email, inviteActionSettings());
   window.localStorage.setItem("emailForSignIn", email);
@@ -314,12 +321,13 @@ function renderAuth(initialError = "") {
       <section class="auth-card">
         <div class="brand-mark">N</div>
         <p class="eyebrow">NAKSHATRA</p>
-        <h1>${hasFirebaseConfig ? "Sign in to continue" : "Connect your Firebase project"}</h1>
-        <p class="muted">${hasFirebaseConfig ? "Enter your account details to continue." : "Add your Firebase web app settings to .env.local, then restart the app."}</p>
+        <h1>${hasFirebaseConfig ? (state.authMode === "signup" ? "Create your account" : "Sign in to continue") : "Connect your Firebase project"}</h1>
+        <p class="muted">${hasFirebaseConfig ? (state.authMode === "signup" ? "Use the email address the business owner invited. You must verify it before signing in." : "Enter your account details to continue.") : "Add your Firebase web app settings to .env.local, then restart the app."}</p>
         ${hasFirebaseConfig ? `
           <form id="auth-form" class="auth-form">
             <label>Email address<input name="email" type="email" autocomplete="email" required placeholder="you@business.com"></label>
-            <label>Password<input name="password" type="password" autocomplete="current-password" minlength="6" required placeholder="At least 6 characters"></label>
+            <label>Password<input name="password" type="password" autocomplete="${state.authMode === "signin" ? "current-password" : "new-password"}" minlength="6" required placeholder="At least 6 characters"></label>
+            ${state.authMode === "signup" ? '<label>Confirm password<input name="confirmPassword" type="password" autocomplete="new-password" minlength="6" required placeholder="Enter the password again"></label>' : ""}
             <button class="button button-primary" type="submit">${state.authMode === "signin" ? "Sign in" : "Create account"}</button>
             <p id="auth-error" class="error-message" aria-live="polite">${escapeHtml(initialError)}</p>
           </form>
@@ -337,30 +345,46 @@ function renderAuth(initialError = "") {
   document.querySelector("#auth-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const email = String(form.get("email"));
+    const email = String(form.get("email") ?? "").trim().toLowerCase();
     const password = String(form.get("password"));
-    const error = document.querySelector("#auth-error");
     const button = event.currentTarget.querySelector("button");
     button.disabled = true;
     button.textContent = "Please wait…";
+    let accountCreated = false;
     try {
       if (state.authMode === "signin") {
         await signInWithEmailAndPassword(auth, email, password);
         window.location.hash = "#/home";
       } else {
-        if (email.trim().toLowerCase() !== ownerEmail) {
-          throw new Error("Only the business owner can create the administrator account. Ask the owner for an invitation.");
-        }
+        validateSignupPassword(password, String(form.get("confirmPassword") ?? ""));
         const credential = await createUserWithEmailAndPassword(auth, email, password);
+        accountCreated = true;
+        const isOwnerAccount = email === ownerEmail;
+        if (!isOwnerAccount) {
+          try {
+            const accessSnapshot = await getDoc(doc(db, "user_access", email));
+            validateActiveRegistrationInvite(accessSnapshot.exists() ? accessSnapshot.data() : null);
+          } catch (inviteError) {
+            try {
+              await deleteUser(credential.user);
+            } catch (cleanupError) {
+              if (auth.currentUser?.uid === credential.user.uid) await signOut(auth);
+              accountCreated = false;
+              throw new Error(`${inviteError.message} The unverified account could not be removed: ${cleanupError.message}`);
+            }
+            accountCreated = false;
+            throw inviteError;
+          }
+          window.localStorage.setItem(pendingPasswordSignupKey, email);
+        }
         await sendEmailVerification(credential.user);
+        renderVerification("A verification email has been sent. Verify your email before signing in.");
       }
     } catch (reason) {
-      if (error?.isConnected) {
-        error.textContent = reason.message;
-        button.disabled = false;
-        button.textContent = state.authMode === "signin" ? "Sign in" : "Create account";
+      if (accountCreated) {
+        renderVerification(`Your account was created, but the verification email could not be sent: ${reason.message}`);
       } else {
-        renderVerification(reason.message);
+        renderAuth(reason.message);
       }
     }
   });
@@ -391,13 +415,31 @@ function renderVerification(errorMessage = "") {
         return;
       }
       await getIdToken(auth.currentUser, true);
-      state.user = auth.currentUser;
-      state.isOwner = auth.currentUser.email?.toLowerCase() === ownerEmail;
-      state.allowedPages = [];
-      state.passwordSetupComplete = true;
-      renderShell();
-      await refreshNavigation();
-      startProductStockSync();
+      const email = auth.currentUser.email?.trim().toLowerCase();
+      if (email === ownerEmail) {
+        state.user = auth.currentUser;
+        state.isOwner = true;
+        state.allowedPages = [];
+        state.passwordSetupComplete = true;
+        renderShell();
+        await refreshNavigation();
+        startProductStockSync();
+        return;
+      }
+      if (!email) throw new Error("The verified account does not have an email address.");
+      const accessRef = doc(db, "user_access", email);
+      const accessSnapshot = await getDoc(accessRef);
+      if (!accessSnapshot.exists() || accessSnapshot.data().status !== "active") {
+        state.authErrorMessage = "This account does not have an active invitation. Ask the owner to invite or reactivate it.";
+        await signOut(auth);
+        return;
+      }
+      if (window.localStorage.getItem(pendingPasswordSignupKey) === email) {
+        await updateDoc(accessRef, { passwordSetupComplete: true });
+        window.localStorage.removeItem(pendingPasswordSignupKey);
+      }
+      state.authErrorMessage = "Email verified. Sign in with your password to continue.";
+      await signOut(auth);
     } catch (error) {
       renderVerification(error.message);
     }
@@ -6021,8 +6063,9 @@ if (!hasFirebaseConfig) {
       return;
     }
     if (!user.emailVerified) {
-      state.authErrorMessage = "This invitation is not verified. Contact the business owner.";
-      await signOut(auth);
+      stopSheetListener();
+      stopProductStockSync();
+      renderVerification("Verify your email before signing in to the ERP.");
       return;
     }
 
