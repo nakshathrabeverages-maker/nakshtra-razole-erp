@@ -31,7 +31,7 @@ test("rejects incomplete or invalid sale dates", () => {
   assert.equal(generateSaleId("2026-12-22", ""), "");
 });
 
-test("sorts sales by date, keeps same-date order, and places invalid dates last", () => {
+test("sorts sales newest-first, keeps same-date order, and places invalid dates last", () => {
   const sales = [
     { id: "later", cells: ["2026-12-23"] },
     { id: "first-same-day", cells: ["2026-12-22"] },
@@ -41,7 +41,7 @@ test("sorts sales by date, keeps same-date order, and places invalid dates last"
 
   assert.deepEqual(
     sortSalesByDate(sales, 0).map((sale) => sale.id),
-    ["first-same-day", "second-same-day", "later", "no-date"],
+    ["later", "first-same-day", "second-same-day", "no-date"],
   );
 });
 

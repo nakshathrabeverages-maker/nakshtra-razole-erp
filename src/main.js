@@ -152,7 +152,8 @@ const WORKBOOK_SHEETS = [
 const REMOVED_SHEET_IDS = new Set(["Liquidity", "liquidity", "Dashboard", "dashboard", "satistics", "day_status", "preform_utilization"]);
 const USER_MANAGEABLE_PAGES = WORKBOOK_SHEETS
   .filter(([id]) => !["expensetype_master", "rawmaetrial_costing"].includes(id) && !REMOVED_SHEET_IDS.has(id))
-  .map(([id, label]) => ({ id, label }));
+  .map(([id, label]) => ({ id, label }))
+  .concat({ id: "business_dashboard", label: "Business Dashboard" });
 
 const DATE_FILTER_SHEET_IDS = new Set([
   "sales",
@@ -478,7 +479,7 @@ function renderShell() {
           <div class="side-section-label">WORKSPACE</div>
           <nav class="nav-list" aria-label="Workspace">
             <a class="nav-link" href="#/home" data-page="home"><span class="nav-icon">${iconFor("home")}</span><span class="nav-copy"><span class="nav-title">Home</span><small class="nav-sheet-name">Monthly overview</small></span></a>
-            ${state.isOwner ? `<a class="nav-link" href="#/dashboard" data-page="dashboard"><span class="nav-icon">${iconFor("dashboard")}</span><span class="nav-copy"><span class="nav-title">Dashboard</span><small class="nav-sheet-name">Financial overview</small></span></a>` : ""}
+            ${state.isOwner || state.allowedPages.includes("business_dashboard") ? `<a class="nav-link" href="#/dashboard" data-page="dashboard"><span class="nav-icon">${iconFor("dashboard")}</span><span class="nav-copy"><span class="nav-title">Dashboard</span><small class="nav-sheet-name">Financial overview</small></span></a>` : ""}
             ${workspaceSheets.map(renderNavLink).join("")}
           </nav>
         </section>
@@ -545,10 +546,10 @@ function renderShell() {
       return;
     }
     if (window.location.hash === "#/dashboard") {
-      if (state.isOwner) showDashboard();
+      if (state.isOwner || state.allowedPages.includes("business_dashboard")) showDashboard();
       else {
         showHomePage();
-        showToast("The Financial Dashboard is available to the business owner only.", true);
+        showToast("You do not have access to the Business Dashboard.", true);
       }
       return;
     }
@@ -749,10 +750,23 @@ async function updateHomeSummary() {
 }
 
 async function showDashboard() {
+  if (!state.isOwner && !state.allowedPages.includes("business_dashboard")) {
+    showHomePage();
+    showToast("You do not have access to the Business Dashboard.", true);
+    return;
+  }
   stopSheetListener();
   state.sheetId = "";
   state.dashboardConfig = null;
   state.dashboardSourceData = null;
+  const dashboardLinks = [
+    ["sales", "Sales"],
+    ["material_purchase", "Purchases"],
+    ["expenses", "Expenses"],
+    ["product_master", "Product Master"],
+    ["rawmaterial_stock", "Raw Material Stock"],
+    ["Day_status", "Daily Status"],
+  ].filter(([sheetId]) => state.isOwner || state.allowedPages.includes(sheetId));
   setActiveNav("dashboard");
   document.querySelector("#crumb-current").textContent = "Dashboard";
   document.querySelector("#add-row-button").hidden = true;
@@ -763,7 +777,7 @@ async function showDashboard() {
         <section class="panel dashboard-finance-panel"><div class="dashboard-panel-heading"><div><h2>Capital and investment</h2><p>Carried-over dated entries</p></div><strong id="capital-total" class="dashboard-total"></strong></div><div class="dashboard-table-wrap"><table class="dashboard-table capital-table"><thead><tr><th>Date</th><th>Type</th><th>Particulars</th><th class="numeric-cell">Amount</th></tr></thead><tbody id="capital-entry-rows"><tr><td colspan="4" class="dashboard-loading">Loading entries…</td></tr></tbody></table></div></section>
         <section class="panel dashboard-finance-panel"><div class="dashboard-panel-heading"><div><h2>Financial summary</h2><p>Live register values and editable workbook inputs</p></div><span class="live-indicator">Live</span></div><div class="dashboard-table-wrap"><table class="dashboard-table summary-table"><thead><tr><th>Particulars</th><th class="numeric-cell">Value</th><th class="numeric-cell">Adjustment</th><th class="numeric-cell">Actual</th></tr></thead><tbody id="financial-summary-rows"><tr><td colspan="4" class="dashboard-loading">Loading financial summary…</td></tr></tbody><tfoot id="financial-summary-footer"></tfoot></table></div></section>
       </div>
-      <div class="dashboard-quick-links"><span>Registers</span><button data-open="sales">Sales</button><button data-open="material_purchase">Purchases</button><button data-open="expenses">Expenses</button><button data-open="product_master">Product Master</button><button data-open="rawmaterial_stock">Raw Material Stock</button><button data-open="Day_status">Daily Status</button></div>
+      ${dashboardLinks.length ? `<div class="dashboard-quick-links"><span>Registers</span>${dashboardLinks.map(([sheetId, label]) => `<button data-open="${sheetId}">${label}</button>`).join("")}</div>` : ""}
     </div>`;
   document.querySelectorAll("[data-open]").forEach((button) => button.addEventListener("click", () => navigateToSheet(button.dataset.open)));
   document.querySelector("#dashboard-edit").addEventListener("click", openDashboardEditor);
@@ -779,7 +793,7 @@ async function updateDashboard() {
       state.dashboardConfig = mergeDashboardConfig(settingsSnapshot.data());
     } else {
       state.dashboardConfig = defaultDashboardConfig();
-      await setDoc(settingsRef, state.dashboardConfig);
+      if (state.isOwner) await setDoc(settingsRef, state.dashboardConfig);
     }
     const [
       salesHeaders,
@@ -789,15 +803,17 @@ async function updateDashboard() {
       purchaseHeaders,
       oldCreditHeaders,
     ] = await Promise.all([
-      fetchHeaders("sales").then(ensureSalesRegisterSchema),
-      fetchHeaders("expenses").then(ensureExpenseRegisterSchema),
-      fetchHeaders("product_master").then(ensureProductMasterClosingStockSchema),
-      fetchHeaders("rawmaterial_stock").then(ensureRawMaterialStockSchema),
-      fetchHeaders("material_purchase").then(ensurePurchaseRegisterSchema),
-      fetchHeaders("old_credits").then(ensureOldCreditsSchema),
+      getPageHeaders("sales", ensureSalesRegisterSchema),
+      getPageHeaders("expenses", ensureExpenseRegisterSchema),
+      getPageHeaders("product_master", ensureProductMasterClosingStockSchema),
+      getPageHeaders("rawmaterial_stock", ensureRawMaterialStockSchema),
+      getPageHeaders("material_purchase", ensurePurchaseRegisterSchema),
+      getPageHeaders("old_credits", ensureOldCreditsSchema),
     ]);
     if (state.sheetId !== "") return;
-    await Promise.all([syncProductClosingStock(), reconcileRawMaterialStock()]);
+    if (state.isOwner) {
+      await Promise.all([syncProductClosingStock(), reconcileRawMaterialStock()]);
+    }
     state.dashboardSourceData = {
       salesHeaders,
       expenseHeaders,
@@ -886,7 +902,9 @@ function renderManagedUsers(users) {
     ? `<div class="user-management-table-wrap"><table class="user-management-table"><thead><tr><th>Email address</th><th>Register access</th><th>Status</th><th>Actions</th></tr></thead><tbody>${users.map((user) => {
       const pageLabels = (user.allowedPages ?? [])
         .filter((page) => page !== "home")
-        .map((page) => USER_MANAGEABLE_PAGES.find((item) => item.id === page)?.label ?? page);
+        .map((page) => page === "dashboard"
+          ? "Legacy dashboard (inactive)"
+          : USER_MANAGEABLE_PAGES.find((item) => item.id === page)?.label ?? page);
       return `<tr><td class="user-email-cell">${escapeHtml(user.email)}</td><td>${pageLabels.length ? pageLabels.map((label) => `<span class="user-access-chip">${escapeHtml(label)}</span>`).join("") : '<span class="user-no-pages">Home only</span>'}</td><td><span class="user-status ${user.status === "active" ? "active" : "inactive"}">${user.status === "active" ? "Active" : "Inactive"}</span></td><td class="user-actions"><button class="text-button" type="button" data-edit-user="${escapeHtml(user.email)}">Edit access</button>${user.status === "active" ? `<button class="text-button" type="button" data-resend-invite="${escapeHtml(user.email)}">Send sign-in link</button><button class="text-button" type="button" data-toggle-user="${escapeHtml(user.email)}">Deactivate</button>` : `<button class="text-button" type="button" data-toggle-user="${escapeHtml(user.email)}">Reactivate</button>`}<button class="text-button user-delete-button" type="button" data-delete-user="${escapeHtml(user.email)}">Remove</button></td></tr>`;
     }).join("")}</tbody></table></div>`
     : `<div class="user-management-empty"><span class="empty-icon">♙</span><h3>No invited users yet</h3><p>Add an email address to send a secure sign-in link and choose page access.</p><button class="button button-primary" type="button" id="empty-add-user">＋ Add first user</button></div>`;
@@ -916,6 +934,7 @@ function openUserEditor(user = null) {
     <form id="user-editor-form">
       <label class="user-editor-email">${user ? "Email address" : "User email address"}<input name="email" type="email" autocomplete="email" value="${escapeHtml(user?.email ?? "")}" ${user ? "readonly" : "required"} placeholder="name@business.com"></label>
       <div class="home-access-note"><strong>Home is always available</strong><span>Each summary figure appears only when its source-register access is granted.</span></div>
+      <div class="home-access-note"><strong>Business Dashboard access includes financial data</strong><span>It grants read access to source registers and lets the user edit dashboard capital entries and manual values.</span></div>
       <fieldset class="user-access-fieldset"><legend>Register page permissions</legend><div class="user-access-checkbox-grid">${USER_MANAGEABLE_PAGES.map((page) => `<label class="user-access-option"><input type="checkbox" data-access-page="${escapeHtml(page.id)}" ${(user?.allowedPages ?? []).includes(page.id) ? "checked" : ""}><span>${escapeHtml(page.label)}</span></label>`).join("")}</div></fieldset>
       <p id="user-editor-error" class="error-message" role="alert"></p>
       <div class="modal-actions"><button type="button" class="button button-secondary" data-close-user-editor>Cancel</button><button type="submit" class="button button-primary">${user ? "Save access" : "Create invitation"}</button></div>
@@ -1094,7 +1113,7 @@ function dashboardConfigValue(config, path) {
 }
 
 function openDashboardEditor() {
-  if (!state.dashboardConfig) return;
+  if (!state.dashboardConfig || (!state.isOwner && !state.allowedPages.includes("business_dashboard"))) return;
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
   backdrop.innerHTML = `<section class="modal-card dashboard-editor-modal" role="dialog" aria-modal="true" aria-labelledby="dashboard-editor-title">

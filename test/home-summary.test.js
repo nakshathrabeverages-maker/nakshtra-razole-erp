@@ -76,6 +76,22 @@ test("shows home metrics only when their source registers are readable", () => {
     casesProduced: false,
     outstandingCredits: true,
   });
+  assert.deepEqual(homeSummaryPermissions({
+    isOwner: false,
+    allowedPages: ["business_dashboard"],
+  }), {
+    casesSold: true,
+    casesProduced: false,
+    outstandingCredits: true,
+  });
+  assert.deepEqual(homeSummaryPermissions({
+    isOwner: false,
+    allowedPages: ["dashboard"],
+  }), {
+    casesSold: false,
+    casesProduced: false,
+    outstandingCredits: false,
+  });
 });
 
 test("gives the owner every home metric", () => {
@@ -100,6 +116,20 @@ test("shows inventory alerts only for registers the user can read", () => {
   assert.deepEqual(homeInventoryPermissions({
     isOwner: false,
     allowedPages: [],
+  }), {
+    product: false,
+    rawMaterial: false,
+  });
+  assert.deepEqual(homeInventoryPermissions({
+    isOwner: false,
+    allowedPages: ["business_dashboard"],
+  }), {
+    product: true,
+    rawMaterial: true,
+  });
+  assert.deepEqual(homeInventoryPermissions({
+    isOwner: false,
+    allowedPages: ["dashboard"],
   }), {
     product: false,
     rawMaterial: false,

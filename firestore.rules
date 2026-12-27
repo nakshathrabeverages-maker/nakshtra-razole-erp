@@ -28,6 +28,8 @@ service cloud.firestore {
           && sheetId in ['product_master', 'sales', 'production', 'rawmaterial_stock', 'material_purchase', 'material_usage', 'old_credits', 'customer_master', 'expenses'])
         || (hasPageAccess('credits')
           && sheetId in ['customer_master', 'sales', 'old_credits'])
+        || (hasPageAccess('business_dashboard')
+          && sheetId in ['sales', 'expenses', 'product_master', 'rawmaterial_stock', 'material_purchase', 'old_credits'])
         || (hasPageAccess('product_master') && sheetId in ['sales', 'production'])
         || (hasPageAccess('rawmaterial_stock') && sheetId in ['material_purchase', 'material_usage'])
         || (hasPageAccess('material_purchase') && sheetId in ['rawmaterial_stock', 'expenses'])
@@ -75,6 +77,10 @@ service cloud.firestore {
           && resource.data.status == 'active'
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['passwordSetupComplete'])
           && request.resource.data.passwordSetupComplete == true);
+    }
+
+    match /app_settings/dashboard {
+      allow read, write: if isOwner() || hasPageAccess('business_dashboard');
     }
 
     match /app_settings/{document=**} {

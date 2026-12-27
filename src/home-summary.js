@@ -168,9 +168,9 @@ export function localBusinessDate(now = new Date()) {
 }
 
 const HOME_SOURCE_GRANTS = {
-  sales: ["sales", "Satistics", "Day_status", "credits", "product_master", "transport"],
+  sales: ["sales", "Satistics", "Day_status", "credits", "product_master", "transport", "business_dashboard"],
   production: ["production", "Satistics", "Day_status", "product_master"],
-  old_credits: ["old_credits", "Day_status", "credits"],
+  old_credits: ["old_credits", "Day_status", "credits", "business_dashboard"],
 };
 
 export function homeSummaryPermissions({ isOwner, allowedPages }) {
@@ -185,9 +185,9 @@ export function homeSummaryPermissions({ isOwner, allowedPages }) {
 
 export function homeInventoryPermissions({ isOwner, allowedPages }) {
   return {
-    product: isOwner || ["product_master", "Day_status", "Satistics", "sales", "production"]
+    product: isOwner || ["product_master", "Day_status", "Satistics", "sales", "production", "business_dashboard"]
       .some((page) => allowedPages.includes(page)),
-    rawMaterial: isOwner || ["rawmaterial_stock", "Day_status", "Satistics", "material_usage", "material_purchase"]
+    rawMaterial: isOwner || ["rawmaterial_stock", "Day_status", "Satistics", "material_usage", "material_purchase", "business_dashboard"]
       .some((page) => allowedPages.includes(page)),
   };
 }

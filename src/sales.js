@@ -72,7 +72,7 @@ export function sortSalesByDate(rows, dateIndex) {
     .sort((a, b) => {
       if (!a.date && b.date) return 1;
       if (a.date && !b.date) return -1;
-      return a.date.localeCompare(b.date) || a.index - b.index;
+      return b.date.localeCompare(a.date) || a.index - b.index;
     })
     .map(({ row }) => row);
 }
