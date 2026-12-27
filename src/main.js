@@ -31,7 +31,13 @@ import {
   where,
   writeBatch,
 } from "firebase/firestore";
-import { buildHomeSummary, homeSummaryPermissions, localBusinessDate } from "./home-summary.js";
+import {
+  buildHomeSummary,
+  buildLowStockSummary,
+  homeInventoryPermissions,
+  homeSummaryPermissions,
+  localBusinessDate,
+} from "./home-summary.js";
 import {
   calculateProductClosingStock,
   calculateProductValue,
@@ -633,6 +639,7 @@ function showHomePage() {
         <article class="home-summary-card home-produced-card"><span class="home-card-icon">⚙</span><p>Cases produced</p><strong id="home-cases-produced">${permissions.casesProduced ? "Loading…" : "Restricted"}</strong><small id="home-cases-produced-note">${permissions.casesProduced ? "This month" : "Production access required"}</small></article>
         <article class="home-summary-card home-credit-card"><span class="home-card-icon">◎</span><p>Outstanding credits</p><strong id="home-outstanding-credits">${permissions.outstandingCredits ? "Loading…" : "Restricted"}</strong><small id="home-outstanding-credits-note">${permissions.outstandingCredits ? "All current customer balances" : "Sales and credit access required"}</small></article>
       </section>
+      <section id="home-low-stock" class="home-low-stock-panel" aria-label="Low stock items"><div class="home-low-stock-heading"><div><p class="eyebrow">INVENTORY ALERTS</p><h2>Low stock items</h2><p class="home-low-stock-hint">Closing stock / minimum stock level</p></div><strong id="home-low-stock-count">Loading…</strong></div><div id="home-low-stock-content" class="home-low-stock-content"><p>Checking stock thresholds…</p></div></section>
       <p id="home-summary-error" class="home-summary-error" role="alert"></p>
       <section class="home-welcome-panel"><div class="home-welcome-mark">N</div><div><h2>Welcome to Nakshatra Beverages</h2><p>Use the workspace and operations pages to manage your assigned business records.</p></div></section>
     </div>`;
@@ -654,6 +661,9 @@ async function updateHomeSummary() {
       const [headers, rows] = await Promise.all([fetchHeaders(sheetId), fetchRows(sheetId)]);
       return { headers, rows };
     };
+    const inventoryPermissions = homeInventoryPermissions(state);
+    const canReadProduct = inventoryPermissions.product;
+    const canReadRaw = inventoryPermissions.rawMaterial;
     const [sales, production, oldCredits] = await Promise.all([
       permissions.casesSold || permissions.outstandingCredits ? loadRegister("sales") : emptyRegister,
       permissions.casesProduced ? loadRegister("production") : emptyRegister,
@@ -680,6 +690,53 @@ async function updateHomeSummary() {
       "en-IN",
       { month: "long", year: "numeric" },
     );
+    const [productResult, rawMaterialResult] = await Promise.all([
+      canReadProduct ? loadRegister("product_master") : Promise.resolve(null),
+      canReadRaw ? loadRegister("rawmaterial_stock") : Promise.resolve(null),
+    ].map((request) => request.then(
+      (register) => ({ register }),
+      (error) => ({ error }),
+    )));
+    if (!document.querySelector("#home-low-stock-count")) return;
+    try {
+      const lowStock = buildLowStockSummary({
+        product: productResult.register ?? emptyRegister,
+        rawMaterial: rawMaterialResult.register ?? emptyRegister,
+      });
+      const lowStockCount = lowStock.products.length + lowStock.rawMaterials.length;
+      const sourceErrors = [
+        !canReadProduct ? "" : productResult.error ? `Product Master could not be loaded: ${productResult.error.message}` : "",
+        !canReadRaw ? "" : rawMaterialResult.error ? `Raw Material Stock could not be loaded: ${rawMaterialResult.error.message}` : "",
+      ].filter(Boolean);
+      const groupMarkup = (title, sourceName, items, canRead, result, configured) => {
+        let content;
+        if (!canRead) content = `<p class="home-low-stock-note">${sourceName} access required.</p>`;
+        else if (result.error) content = `<p class="home-low-stock-error">${escapeHtml(`${sourceName} could not be loaded: ${result.error.message}`)}</p>`;
+        else if (!configured) content = `<p class="home-low-stock-note">Set positive Minimum Stock Level values in ${sourceName} to enable alerts.</p>`;
+        else if (!items.length) content = '<p class="home-low-stock-note">No items are below minimum stock.</p>';
+        else content = `<ul>${items.map((item) => `<li><span>${escapeHtml(item.name)}</span><strong>${escapeHtml(Number(item.closing).toLocaleString("en-IN", { maximumFractionDigits: 3 }))} / ${escapeHtml(Number(item.minimum).toLocaleString("en-IN", { maximumFractionDigits: 3 }))}${item.unit ? ` ${escapeHtml(item.unit)}` : ""}</strong></li>`).join("")}</ul>`;
+        return `<div class="home-low-stock-group"><h3>${title}</h3>${content}</div>`;
+      };
+      document.querySelector("#home-low-stock-count").textContent = lowStockCount
+        ? `${lowStockCount} low`
+        : !canReadProduct && !canReadRaw
+          ? "Restricted"
+          : sourceErrors.length
+            ? "Check access"
+            : (canReadProduct && !lowStock.productsConfigured)
+              || (canReadRaw && !lowStock.rawMaterialsConfigured)
+              ? "Setup needed"
+              : canReadProduct && canReadRaw ? "All stocked" : "Partial access";
+      document.querySelector("#home-low-stock-content").innerHTML = [
+        groupMarkup("Finished goods", "Product Master", lowStock.products, canReadProduct, productResult, lowStock.productsConfigured),
+        groupMarkup("Raw materials", "Raw Material Stock", lowStock.rawMaterials, canReadRaw, rawMaterialResult, lowStock.rawMaterialsConfigured),
+      ].join("");
+    } catch (error) {
+      document.querySelector("#home-low-stock-count").textContent = "Unavailable";
+      document.querySelector("#home-low-stock-content").innerHTML =
+        `<p class="home-low-stock-error">Low-stock alerts could not be calculated: ${escapeHtml(error.message)}</p>`;
+      showToast(`Could not calculate low-stock alerts: ${error.message}`, true);
+    }
   } catch (error) {
     errorElement.textContent = `Summary could not be loaded: ${error.message}`;
     showToast(`Could not load home summary: ${error.message}`, true);

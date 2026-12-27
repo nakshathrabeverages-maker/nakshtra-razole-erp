@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildHomeSummary, homeSummaryPermissions, localBusinessDate } from "../src/home-summary.js";
+import {
+  buildHomeSummary,
+  buildLowStockSummary,
+  homeInventoryPermissions,
+  homeSummaryPermissions,
+  localBusinessDate,
+} from "../src/home-summary.js";
 
 const inputs = {
   sales: {
@@ -81,4 +87,66 @@ test("gives the owner every home metric", () => {
     casesProduced: true,
     outstandingCredits: true,
   });
+});
+
+test("shows inventory alerts only for registers the user can read", () => {
+  assert.deepEqual(homeInventoryPermissions({
+    isOwner: false,
+    allowedPages: ["sales", "material_purchase"],
+  }), {
+    product: true,
+    rawMaterial: true,
+  });
+  assert.deepEqual(homeInventoryPermissions({
+    isOwner: false,
+    allowedPages: [],
+  }), {
+    product: false,
+    rawMaterial: false,
+  });
+});
+
+test("flags stock at or below its configured minimum and ignores unconfigured or total rows", () => {
+  const summary = buildLowStockSummary({
+    product: {
+      headers: ["Name", "Closing Stock", "Minimum Stock Level", "Unit"],
+      rows: [
+        { cells: ["At minimum", "10", "10", "cases"] },
+        { cells: ["Below minimum", "2", "10", "cases"] },
+        { cells: ["Above minimum", "11", "10", "cases"] },
+        { cells: ["No minimum", "0", "", "cases"] },
+        { cells: ["Zero minimum", "0", "0", "cases"] },
+        { cells: ["Total Finished Goods", "12", "10", "cases"] },
+      ],
+    },
+    rawMaterial: {
+      headers: ["Material", "Closing Stock", "Minimum Stock Level", "Unit"],
+      rows: [{ cells: ["Caps", "100", "200", "pieces"] }],
+    },
+  });
+  assert.deepEqual(summary.products, [
+    { name: "Below minimum", closing: 2, minimum: 10, unit: "cases" },
+    { name: "At minimum", closing: 10, minimum: 10, unit: "cases" },
+  ]);
+  assert.deepEqual(summary.rawMaterials, [
+    { name: "Caps", closing: 100, minimum: 200, unit: "pieces" },
+  ]);
+  assert.equal(summary.productsConfigured, true);
+  assert.equal(summary.rawMaterialsConfigured, true);
+});
+
+test("reports when a stock register has no configured minimum column", () => {
+  const summary = buildLowStockSummary({
+    product: {
+      headers: ["Name", "Current Stock"],
+      rows: [{ cells: ["Water 500 ml", "20"] }],
+    },
+    rawMaterial: {
+      headers: ["Material", "Closing Stock", "Minimum Stock Level"],
+      rows: [{ cells: ["Caps", "0", "0"] }],
+    },
+  });
+  assert.deepEqual(summary.products, []);
+  assert.equal(summary.productsConfigured, false);
+  assert.equal(summary.rawMaterialsConfigured, false);
 });
