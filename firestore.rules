@@ -23,8 +23,27 @@ service cloud.firestore {
         && pageId in get(/databases/$(database)/documents/user_access/$(request.auth.token.email.lower())).data.allowedPages;
     }
 
+    function canCreateOrders() {
+      return isOwner() || hasPageAccess('order_entry');
+    }
+
+    function canManageOrders() {
+      return isOwner() || hasPageAccess('order_management');
+    }
+
+    function canViewAllOrders() {
+      return isOwner() || hasPageAccess('view_all_orders');
+    }
+
+    function canManageOrder(orderData) {
+      return canManageOrders()
+        && (canViewAllOrders() || orderData.createdBy == request.auth.token.email.lower());
+    }
+
     function canReadSheet(sheetId) {
       return isOwner()
+        || (hasPageAccess('order_entry') && sheetId in ['customer_master', 'product_master'])
+        || (canManageOrders() && sheetId in ['production', 'material_usage', 'transport', 'product_master'])
         || ((sheetId == 'salary_attendance') && (hasPageAccess('attendance') || hasPageAccess('salary')))
         || ((sheetId == 'attendance' || sheetId == 'salary') && hasPageAccess(sheetId))
         || hasPageAccess(sheetId)
@@ -41,10 +60,122 @@ service cloud.firestore {
         || (hasPageAccess('material_purchase') && sheetId in ['rawmaterial_stock', 'expenses'])
         || (hasPageAccess('material_usage') && sheetId == 'rawmaterial_stock')
         || (hasPageAccess('sales') && sheetId in ['product_master', 'customer_master', 'transport', 'expenses'])
+        || (hasPageAccess('sales') && sheetId in ['production', 'material_usage'])
         || (hasPageAccess('production') && sheetId == 'product_master')
         || (hasPageAccess('transport') && sheetId in ['sales', 'expenses'])
         || (hasPageAccess('expenses') && sheetId == 'expensetype_master')
         || (hasPageAccess('old_credits') && sheetId == 'customer_master');
+    }
+
+    function isSalesPrerequisitePlaceholder(sheetId) {
+      return request.resource.data.keys().hasOnly([
+          'cells',
+          'order',
+          'recordDate',
+          'updatedAt',
+          'salesPrerequisitePlaceholder',
+          'placeholderType',
+          'placeholderEntry',
+          'placeholderCategory',
+          'placeholderUnit'
+        ])
+        && request.resource.data.salesPrerequisitePlaceholder == true
+        && request.resource.data.placeholderType == sheetId
+        && request.resource.data.recordDate is string
+        && request.resource.data.placeholderEntry is string
+        && request.resource.data.placeholderCategory is string
+        && request.resource.data.placeholderUnit is string
+        && request.resource.data.cells is list
+        && request.resource.data.cells.hasAll([
+          request.resource.data.recordDate,
+          0,
+          request.resource.data.placeholderEntry
+        ])
+        && request.resource.data.cells.hasOnly([
+          '',
+          request.resource.data.recordDate,
+          0,
+          request.resource.data.placeholderEntry,
+          request.resource.data.placeholderCategory,
+          request.resource.data.placeholderUnit,
+          'Zero-quantity prerequisite placeholder'
+        ]);
+    }
+
+    function isOrderCustomerCreate() {
+      return hasPageAccess('order_entry')
+        && request.resource.data.keys().hasOnly([
+          'cells',
+          'order',
+          'recordDate',
+          'updatedAt',
+          'orderEntryCreatedBy'
+        ])
+        && request.resource.data.cells is list
+        && request.resource.data.orderEntryCreatedBy == request.auth.token.email.lower();
+    }
+
+    function isNewOrderValid() {
+      return request.resource.data.keys().hasAll([
+          'customer',
+          'lines',
+          'orderDate',
+          'deliveryDate',
+          'status',
+          'createdBy',
+          'createdByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'customer',
+          'lines',
+          'orderDate',
+          'deliveryDate',
+          'status',
+          'createdBy',
+          'createdByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.customer is string
+        && request.resource.data.customer.size() > 0
+        && request.resource.data.lines is list
+        && request.resource.data.lines.size() > 0
+        && request.resource.data.lines.size() <= 100
+        && request.resource.data.orderDate is string
+        && request.resource.data.orderDate.size() > 0
+        && request.resource.data.deliveryDate is string
+        && request.resource.data.deliveryDate.size() > 0
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdBy == request.auth.token.email.lower()
+        && request.resource.data.createdByName is string
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+    }
+
+    function isOrderSalesRowCreate(rowId) {
+      return 'orderId' in request.resource.data
+        && request.resource.data.orderId is string
+        && existsAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId))
+        && canManageOrder(getAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data)
+        && getAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.status == 'dispatched'
+        && getAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.saleId == request.resource.data.saleId
+        && rowId in getAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.salesRowIds
+        && request.resource.data.cells is list
+        && request.resource.data.cells.size() > 1
+        && request.resource.data.cells[1] == request.resource.data.saleId;
+    }
+
+    function isOrderTransportRowCreate(rowId) {
+      return 'orderId' in request.resource.data
+        && request.resource.data.orderId is string
+        && existsAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId))
+        && canManageOrder(getAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data)
+        && getAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.status == 'dispatched'
+        && getAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.transportRowId == rowId
+        && getAfter(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.saleId == request.resource.data.sourceSaleId
+        && request.resource.data.cells is list;
     }
 
     function canWriteSheet(sheetId) {
@@ -57,6 +188,31 @@ service cloud.firestore {
         || (hasPageAccess('material_purchase') && sheetId in ['expenses', 'rawmaterial_stock'])
         || (hasPageAccess('material_usage') && sheetId == 'rawmaterial_stock')
         || (hasPageAccess('transport') && sheetId == 'expenses');
+    }
+
+    function salesRowHasSaleId(rowData) {
+      return rowData.cells is list
+        && rowData.cells.size() > 1
+        && ('saleId' in rowData)
+        && rowData.saleId is string
+        && rowData.saleId != ''
+        && rowData.cells[1] == rowData.saleId;
+    }
+
+    function salesInvoiceIsLocked(rowData) {
+      return (('invoiceLocked' in rowData) && rowData.invoiceLocked == true)
+        || (salesRowHasSaleId(rowData)
+          && existsAfter(/databases/$(database)/documents/invoice_locks/$(rowData.saleId)));
+    }
+
+    function isInvoiceLockMetadataWrite() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saleId', 'invoiceLocked'])
+        && request.resource.data.cells == resource.data.cells
+        && request.resource.data.invoiceLocked == true
+        && salesRowHasSaleId(request.resource.data)
+        && (!('saleId' in resource.data) || resource.data.saleId == request.resource.data.saleId)
+        && (!('invoiceLocked' in resource.data) || resource.data.invoiceLocked != true)
+        && existsAfter(/databases/$(database)/documents/invoice_locks/$(request.resource.data.saleId));
     }
 
     function freezeDate(sheetId) {
@@ -93,31 +249,121 @@ service cloud.firestore {
       allow read, write: if isOwner();
     }
 
+    match /invoice_locks/{saleId} {
+      allow get: if canReadSheet('sales') || canManageOrders();
+      allow create: if canWriteSheet('sales')
+        && !exists(/databases/$(database)/documents/invoice_locks/$(saleId))
+        && request.resource.data.keys().hasOnly(['saleId', 'generatedBy', 'generatedAt'])
+        && request.resource.data.saleId == saleId
+        && request.resource.data.generatedBy == request.auth.token.email.lower();
+      allow update, delete: if isOwner();
+    }
+
+    match /orders/{orderId} {
+      allow get, list: if canViewAllOrders()
+        || ((canCreateOrders() || canManageOrders())
+          && resource.data.createdBy == request.auth.token.email.lower());
+      allow create: if canCreateOrders() && isNewOrderValid();
+      allow update: if (
+          (canCreateOrders()
+            && resource.data.status == 'pending'
+            && resource.data.createdBy == request.auth.token.email.lower()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'customer',
+              'lines',
+              'deliveryDate',
+              'updatedAt'
+            ])
+            && request.resource.data.status == 'pending')
+          || (canManageOrder(resource.data)
+            && resource.data.status == 'pending'
+            && request.resource.data.status == 'accepted'
+            && request.resource.data.acceptedBy == request.auth.token.email.lower()
+            && request.resource.data.acceptedAt is timestamp
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status',
+              'acceptedBy',
+              'acceptedAt',
+              'updatedAt'
+            ]))
+          || (canManageOrder(resource.data)
+            && resource.data.status in ['pending', 'accepted']
+            && request.resource.data.status == 'cancelled'
+            && request.resource.data.cancelledBy == request.auth.token.email.lower()
+            && request.resource.data.cancelledAt is timestamp
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status',
+              'cancelledBy',
+              'cancelledAt',
+              'updatedAt'
+            ]))
+          || (canManageOrder(resource.data)
+            && resource.data.status == 'accepted'
+            && request.resource.data.status == 'dispatched'
+            && request.resource.data.dispatchedBy == request.auth.token.email.lower()
+            && request.resource.data.dispatchedAt is timestamp
+            && request.resource.data.saleId is string
+            && request.resource.data.salesRowIds is list
+            && request.resource.data.salesRowIds.size() == resource.data.lines.size()
+            && request.resource.data.transportRowId is string
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status',
+              'dispatchedBy',
+              'dispatchedAt',
+              'saleId',
+              'salesRowIds',
+              'transportRowId',
+              'updatedAt'
+            ])));
+      allow delete: if canCreateOrders()
+        && resource.data.status == 'pending'
+        && resource.data.createdBy == request.auth.token.email.lower();
+    }
+
     match /sheets/{sheetId} {
-      allow read: if canReadSheet(sheetId)
+      allow get: if canReadSheet(sheetId)
+        || (sheetId == 'sales' && canManageOrders())
+        || (sheetId == 'expenses' && (hasPageAccess('salary_attendance') || hasPageAccess('attendance') || hasPageAccess('salary')));
+      allow list: if canReadSheet(sheetId)
         || (sheetId == 'expenses' && (hasPageAccess('salary_attendance') || hasPageAccess('attendance') || hasPageAccess('salary')));
       allow write: if canWriteSheet(sheetId);
 
       match /rows/{rowId} {
         allow read: if canReadSheet(sheetId);
-        allow create: if (canWriteSheet(sheetId)
+        allow create: if (
+          canWriteSheet(sheetId)
           || (sheetId == 'expenses'
             && hasPageAccess('salary_attendance')
             && request.resource.data.sourcePayrollId == rowId
-            && request.resource.data.sourcePayrollMonth is string))
-          && !rowIsFrozen(sheetId, request.resource.data.recordDate);
+            && request.resource.data.sourcePayrollMonth is string)
+          || (sheetId in ['production', 'material_usage']
+            && (hasPageAccess('sales') || canManageOrders())
+            && isSalesPrerequisitePlaceholder(sheetId))
+          || (sheetId == 'customer_master' && isOrderCustomerCreate())
+          || (sheetId == 'sales' && isOrderSalesRowCreate(rowId))
+          || (sheetId == 'transport' && isOrderTransportRowCreate(rowId)))
+          && !rowIsFrozen(sheetId, request.resource.data.recordDate)
+          && (sheetId != 'sales' || isOwner()
+            || (salesRowHasSaleId(request.resource.data)
+              && !salesInvoiceIsLocked(request.resource.data)));
         allow update: if (canWriteSheet(sheetId)
           || (sheetId == 'expenses'
             && hasPageAccess('salary_attendance')
             && request.resource.data.sourcePayrollId == rowId
             && request.resource.data.sourcePayrollMonth is string))
-          && !rowIsFrozen(sheetId, request.resource.data.recordDate);
+          && !rowIsFrozen(sheetId, request.resource.data.recordDate)
+          && (sheetId != 'sales' || isOwner()
+            || (salesRowHasSaleId(request.resource.data)
+              && !salesInvoiceIsLocked(resource.data)
+              && !salesInvoiceIsLocked(request.resource.data))
+            || isInvoiceLockMetadataWrite());
         allow delete: if (canWriteSheet(sheetId)
           || (sheetId == 'expenses'
             && hasPageAccess('salary_attendance')
             && resource.data.sourcePayrollId == rowId
             && resource.data.sourcePayrollMonth is string))
-          && !rowIsFrozen(sheetId, resource.data.recordDate);
+          && !rowIsFrozen(sheetId, resource.data.recordDate)
+          && (sheetId != 'sales' || isOwner() || !salesInvoiceIsLocked(resource.data));
       }
 
       match /{nestedDocument=**} {

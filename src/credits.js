@@ -94,6 +94,20 @@ export function sumCreditSummary(rows) {
   }, { oldCredit: 0, totalCredit: 0 });
 }
 
+export function sortCreditRowsByAmount(rows, amountIndex, direction = "desc") {
+  if (amountIndex < 0) throw new Error("Credits is missing its Total Credit column.");
+  if (!["asc", "desc"].includes(direction)) throw new Error("Credit sort direction must be asc or desc.");
+  return [...rows].sort((left, right) => {
+    const leftAmount = creditAmount(left.cells?.[amountIndex], "Credit balance");
+    const rightAmount = creditAmount(right.cells?.[amountIndex], "Credit balance");
+    const amountOrder = direction === "desc"
+      ? rightAmount - leftAmount
+      : leftAmount - rightAmount;
+    return amountOrder
+      || String(left.cells?.[0] ?? "").localeCompare(String(right.cells?.[0] ?? ""));
+  });
+}
+
 function findCreditColumn(headers, candidates) {
   return headers.findIndex((header) => candidates.includes(normalizedCreditHeader(header)));
 }

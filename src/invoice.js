@@ -77,6 +77,9 @@ export function buildSalesInvoices(headers, rows) {
         total: 0,
         paid: 0,
         remaining: 0,
+        rowIds: [],
+        sourceRows: [],
+        locked: true,
         firstRow: rowIndex,
       };
       invoices.set(saleId, invoice);
@@ -99,6 +102,9 @@ export function buildSalesInvoices(headers, rows) {
     invoice.total += total;
     invoice.paid += paid;
     invoice.remaining += remaining;
+    if (row.id) invoice.rowIds.push(row.id);
+    invoice.sourceRows.push({ id: row.id, cells: [...cells] });
+    invoice.locked = invoice.locked && row.invoiceLocked === true;
   });
 
   return [...invoices.values()].sort((left, right) => {

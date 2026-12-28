@@ -15,6 +15,30 @@ export function saleDateInputValue(value) {
   return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
+export function previousSalesPrerequisiteDate(value) {
+  const date = saleDateInputValue(value);
+  if (!date) return "";
+  const previous = new Date(`${date}T00:00:00.000Z`);
+  previous.setUTCDate(previous.getUTCDate() - 1);
+  return previous.toISOString().slice(0, 10);
+}
+
+export function registerDateColumnIndex(headers, dateHeaders) {
+  const candidates = new Set(dateHeaders.map((header) =>
+    String(header).toLowerCase().replace(/[^a-z0-9]/g, ""),
+  ));
+  return headers.findIndex((header) =>
+    candidates.has(String(header ?? "").toLowerCase().replace(/[^a-z0-9]/g, "")),
+  );
+}
+
+export function registerHasEntryForDate(headers, rows, date, dateHeaders) {
+  const dateIndex = registerDateColumnIndex(headers, dateHeaders);
+  const targetDate = saleDateInputValue(date);
+  if (dateIndex < 0 || !targetDate) return false;
+  return rows.some((row) => saleDateInputValue(row.cells?.[dateIndex]) === targetDate);
+}
+
 export function generateSaleId(dateValue, customerValue) {
   const date = saleDateInputValue(dateValue);
   const customer = String(customerValue ?? "")

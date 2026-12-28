@@ -35,6 +35,17 @@ test("groups sale lines into customer invoices and orders newest dates first", (
   assert.equal(invoices[1].remaining, 240);
 });
 
+test("tracks invoice rows and whether every row has already been issued", () => {
+  const invoice = buildSalesInvoices(headers, [
+    { id: "row-1", invoiceLocked: true, cells: ["2026-12-22", "SALE-22", "Lavin 500 ml", "Customer A", "2", "110", "220", "100", "0", "100", "120"] },
+    { id: "row-2", invoiceLocked: true, cells: ["2026-12-22", "SALE-22", "Iceberg 500 ml", "Customer A", "1", "120", "120", "0", "0", "0", "120"] },
+  ])[0];
+
+  assert.deepEqual(invoice.rowIds, ["row-1", "row-2"]);
+  assert.equal(invoice.sourceRows.length, 2);
+  assert.equal(invoice.locked, true);
+});
+
 test("rejects inconsistent grouped sales instead of printing a mixed invoice", () => {
   assert.throws(
     () => buildSalesInvoices(headers, [

@@ -6,6 +6,7 @@ import {
   buildCreditsSummary,
   calculateRemainingCredit,
   normalizeOldCreditsHeaders,
+  sortCreditRowsByAmount,
   sumCreditSummary,
   validateOldCreditsCustomer,
   withCalculatedRemainingCredit,
@@ -17,6 +18,18 @@ const creditUpdateInputs = {
   salesHeaders: ["Sale ID", "Sale Date", "Customer", "Remaining Amount"],
   oldCreditHeaders: ["Customer", "Total Credit", "Received Amount", "Remaining Credit", "Remarks"],
 };
+
+test("sorts credit rows by Total Credit in either direction without mutating input", () => {
+  const rows = [
+    { cells: ["B", 200, 300, 500] },
+    { cells: ["A", 500, 300, 800] },
+    { cells: ["C", 100, 100, 200] },
+  ];
+
+  assert.deepEqual(sortCreditRowsByAmount(rows, 3, "desc").map((row) => row.cells[0]), ["A", "B", "C"]);
+  assert.deepEqual(sortCreditRowsByAmount(rows, 3, "asc").map((row) => row.cells[0]), ["C", "B", "A"]);
+  assert.deepEqual(rows.map((row) => row.cells[0]), ["B", "A", "C"]);
+});
 
 test("migrates only the five required credit columns and maps their existing values", () => {
   const migration = normalizeOldCreditsHeaders([

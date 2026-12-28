@@ -4,12 +4,15 @@ import { resolve } from "node:path";
 import { applicationDefault, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
+import { AuthAccountRemovalError, deleteInactiveAuthAccount } from "./auth-account-service.js";
 import { copyToClipboard } from "./clipboard.js";
 import { AuthLinkRequestError, generateAuthActionLink } from "./auth-link-service.js";
 
 const host = "127.0.0.1";
 const port = 38761;
-const route = "/api/copy-auth-link";
+const copyLinkRoute = "/api/copy-auth-link";
+const deleteAccountRoute = "/api/delete-auth-account";
+const routes = new Set([copyLinkRoute, deleteAccountRoute]);
 const allowedOrigins = new Set([
   "https://nakshtra-razole.web.app",
   "https://nakshtra-razole.firebaseapp.com",
@@ -93,7 +96,7 @@ const server = createServer(async (request, response) => {
     sendJson(response, 403, { error: "This app origin is not allowed to use the local helper." });
     return;
   }
-  if (request.url !== route) {
+  if (!routes.has(request.url)) {
     sendJson(response, 404, { error: "Not found." });
     return;
   }
@@ -114,7 +117,7 @@ const server = createServer(async (request, response) => {
   try {
     const authorization = request.headers.authorization;
     const token = typeof authorization === "string" ? authorization.match(/^Bearer\s+(\S+)$/i)?.[1] : null;
-    if (!token) throw new RequestError(401, "Sign in as the business owner before copying a link.");
+    if (!token) throw new RequestError(401, "Sign in as the business owner before managing an account.");
 
     let decoded;
     try {
@@ -123,11 +126,16 @@ const server = createServer(async (request, response) => {
       throw new RequestError(401, "The owner sign-in has expired. Sign in again and retry.");
     }
     if (decoded.email_verified !== true || decoded.email?.trim().toLowerCase() !== ownerEmail) {
-      throw new RequestError(403, "Only the verified business owner can copy account links.");
+      throw new RequestError(403, "Only the verified business owner can manage account links or removals.");
     }
 
     const body = await readJsonBody(request);
     const email = typeof body.email === "string" ? body.email : "";
+    if (request.url === deleteAccountRoute) {
+      const result = await deleteInactiveAuthAccount({ email, ownerEmail, auth, firestore });
+      sendJson(response, 200, { deleted: true, alreadyDeleted: result.alreadyDeleted });
+      return;
+    }
     const type = body.type;
     const link = await generateAuthActionLink({ email, type, project, auth, firestore });
     const clipboard = copyToClipboard(link);
@@ -137,12 +145,12 @@ const server = createServer(async (request, response) => {
     sendJson(response, 200, { copied: true, type });
   } catch (error) {
     const status = error instanceof RequestError ? error.status
-      : error instanceof AuthLinkRequestError ? 400
+      : error instanceof AuthLinkRequestError || error instanceof AuthAccountRemovalError ? 400
         : 500;
-    if (status === 500) console.error("Could not generate and copy the account link:", error);
+    if (status === 500) console.error("Could not complete the local account action:", error);
     sendJson(response, status, {
       error: status === 500
-        ? "The local helper could not generate or copy the link. Check its terminal output."
+        ? "The local helper could not complete the account action. Check its terminal output."
         : error.message,
     });
   }
@@ -154,5 +162,5 @@ server.on("error", (error) => {
 });
 server.listen(port, host, () => {
   console.log(`Owner link helper listening on http://${host}:${port}`);
-  console.log("Keep this terminal open while using Copy link in User Management. Press Ctrl+C to stop.");
+  console.log("Keep this terminal open while copying links or removing Firebase accounts in User Management. Press Ctrl+C to stop.");
 });

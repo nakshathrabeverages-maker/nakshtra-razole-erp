@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   calculateSaleAmounts,
   generateSaleId,
+  previousSalesPrerequisiteDate,
+  registerHasEntryForDate,
   saleGroupRequiresTransport,
   saleDateInputValue,
   saleStatusForRemainingAmount,
@@ -10,6 +12,24 @@ import {
   salesDateGroupStarts,
   sortSalesByDate,
 } from "../src/sales.js";
+
+test("gets the previous calendar date for a sale date", () => {
+  assert.equal(previousSalesPrerequisiteDate("2027-01-01"), "2026-12-31");
+  assert.equal(previousSalesPrerequisiteDate("01/03/2027"), "2027-02-28");
+  assert.equal(previousSalesPrerequisiteDate("invalid"), "");
+});
+
+test("checks prerequisite register entries by their date column", () => {
+  const headers = ["Quantity", "Production Date *"];
+  const rows = [
+    { cells: [10, "2026-12-26"] },
+    { cells: [0, "27/12/2026"] },
+  ];
+
+  assert.equal(registerHasEntryForDate(headers, rows, "2026-12-27", ["production date", "date"]), true);
+  assert.equal(registerHasEntryForDate(headers, rows, "2026-12-28", ["production date", "date"]), false);
+  assert.equal(registerHasEntryForDate(headers, rows, "2026-12-27", ["usage date", "date"]), false);
+});
 
 test("generates the same sale ID for the same date and customer", () => {
   const first = generateSaleId("2026-12-22", "Nakshatra Beverages");

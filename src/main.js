@@ -70,6 +70,9 @@ import {
 import {
   calculateSaleAmounts,
   generateSaleId,
+  previousSalesPrerequisiteDate,
+  registerDateColumnIndex as salesRegisterDateColumnIndex,
+  registerHasEntryForDate,
   saleStatusForRemainingAmount,
   saleDateInputValue,
   saleTransportValue,
@@ -95,14 +98,16 @@ import {
   buildCreditUpdatePlan,
   buildCreditsSummary,
   normalizeOldCreditsHeaders,
+  sortCreditRowsByAmount,
   sumCreditSummary,
   validateOldCreditsCustomer,
   withCalculatedRemainingCredit,
 } from "./credits.js";
+import { allocateOrderPayments, filterOrdersByDate, validateOrderLines } from "./orders.js";
 import { buildDailyStatusReport, previousDateString } from "./daily-status.js";
 import { buildDashboardSummary, defaultDashboardConfig } from "./dashboard.js";
 import { isRegisterRowFrozen, normalizedIsoDate, registerRecordDate } from "./register-freeze.js";
-import { buildCrossLinkedReport } from "./reports.js";
+import { buildCrossLinkedReport, sortReportRows } from "./reports.js";
 import {
   buildDailyStatistics,
   buildDailyStatisticsTotal,
@@ -161,10 +166,18 @@ const WORKBOOK_SHEETS = [
   ["Satistics", "Statistics", "Business statistics"],
 ];
 const REMOVED_SHEET_IDS = new Set(["Liquidity", "liquidity", "Dashboard", "dashboard", "satistics", "day_status", "preform_utilization"]);
+const ORDER_PAGES = [
+  { id: "order_entry", label: "Create Orders", description: "Customer order entry" },
+  { id: "order_management", label: "Order Management", description: "Review and dispatch" },
+];
 const USER_MANAGEABLE_PAGES = WORKBOOK_SHEETS
   .filter(([id]) => !["expensetype_master", "rawmaetrial_costing"].includes(id) && !REMOVED_SHEET_IDS.has(id))
   .map(([id, label]) => ({ id, label }))
-  .concat({ id: "business_dashboard", label: "Business Dashboard" });
+  .concat(
+    { id: "business_dashboard", label: "Business Dashboard" },
+    ...ORDER_PAGES.map(({ id, label }) => ({ id, label })),
+    { id: "view_all_orders", label: "View all orders" },
+  );
 
 const DATE_FILTER_SHEET_IDS = new Set([
   "sales",
@@ -187,6 +200,9 @@ const CSV_EXPORT_SHEET_IDS = new Set([
   "transport",
   "production",
   "credits",
+  "customer_master",
+  "product_master",
+  "rawmaterial_stock",
   "Satistics",
 ]);
 const SUMMARY_REGISTER_IDS = new Set([
@@ -235,6 +251,7 @@ const state = {
   materialStockHeaders: [],
   materialStockRows: [],
   showActiveCreditsOnly: true,
+  creditSortOrder: "desc",
   staffEmployees: [],
   staffPayrollRecords: new Map(),
   staffMonth: "",
@@ -515,6 +532,9 @@ function renderShell() {
     || id === "rawmaterial_stock";
   const workspaceSheets = visibleNavItems.filter(isWorkspaceSheet);
   const operationSheets = visibleNavItems.filter(([id]) => !isWorkspaceSheet([id]));
+  const visibleOrderPages = ORDER_PAGES.filter(({ id }) =>
+    state.isOwner || state.allowedPages.includes(id),
+  );
   const renderNavLink = ([id, label]) => `
         <a class="nav-link" href="#/sheets/${encodeURIComponent(id)}" data-sheet="${escapeHtml(id)}" title="${escapeHtml(label)}"><span class="nav-icon">${iconFor(id)}</span><span class="nav-copy"><span class="nav-title">${escapeHtml(label)}</span><small class="nav-sheet-name">${escapeHtml(id)}</small></span></a>
         `;
@@ -535,6 +555,7 @@ function renderShell() {
           <div class="side-section-label">OPERATIONS</div>
           <nav class="nav-list" aria-label="Operations">
             ${operationSheets.map(renderNavLink).join("")}
+            ${visibleOrderPages.map(({ id, label, description }) => `<a class="nav-link" href="${id === "order_entry" ? "#/orders" : "#/order-management"}" data-sheet="${escapeHtml(id)}" title="${escapeHtml(label)}"><span class="nav-icon">${iconFor(id)}</span><span class="nav-copy"><span class="nav-title">${escapeHtml(label)}</span><small class="nav-sheet-name">${escapeHtml(description)}</small></span></a>`).join("")}
           </nav>
         </section>
         ${state.isOwner ? `<section class="sidebar-section admin-section"><div class="side-section-label">ADMINISTRATION</div><nav class="nav-list" aria-label="Administration"><a class="nav-link" href="#/users" data-page="users"><span class="nav-icon">${iconFor("users")}</span><span class="nav-copy"><span class="nav-title">User Management</span><small class="nav-sheet-name">Accounts & page access</small></span></a></nav></section>` : ""}
@@ -557,6 +578,22 @@ function renderShell() {
     <div id="toast" class="toast" role="status" aria-live="polite"></div>`;
 
   const renderCurrentRoute = () => {
+    if (window.location.hash === "#/orders") {
+      if (state.isOwner || state.allowedPages.includes("order_entry")) openOrderEntryPage();
+      else {
+        showHomePage();
+        showToast("You do not have access to Order Entry.", true);
+      }
+      return;
+    }
+    if (window.location.hash === "#/order-management") {
+      if (state.isOwner || state.allowedPages.includes("order_management")) openOrderManagementPage();
+      else {
+        showHomePage();
+        showToast("You do not have access to Order Management.", true);
+      }
+      return;
+    }
     if (window.location.hash === "#/sheets/reports") {
       openSheet("reports");
       return;
@@ -649,6 +686,8 @@ function iconFor(id) {
     customer_master: "♙", rawmaterial_stock: "▤", production: "⚙",
     material_usage: "◫", transport: "⇢", credits: "◎", attendance: "♧", salary: "₹",
     Day_status: "◷",
+    order_entry: "▤",
+    order_management: "⇢",
   };
   return icons[id] ?? "·";
 }
@@ -914,7 +953,7 @@ async function showUserManagement() {
   document.querySelector("#add-row-button").hidden = true;
   document.querySelector("#page-content").innerHTML = `
     <div class="page-heading"><div><p class="eyebrow">ADMINISTRATION</p><h1>User Management</h1><p class="muted">Invite staff and control which registers they can access.</p></div><button id="add-user-button" class="button button-primary" type="button">＋ Add user</button></div>
-    <section class="panel user-management-panel"><div class="user-management-heading"><div><h2>Team access</h2><p>Invited users receive an email sign-in link and set their own password. Start <code>npm run auth-link-helper</code> to enable Copy link without sending email.</p></div><button id="reload-users" class="button button-secondary" type="button">Refresh</button></div><div id="managed-users-content" class="user-management-content"><div class="table-loading"><span class="spinner"></span>Loading users…</div></div></section>`;
+    <section class="panel user-management-panel"><div class="user-management-heading"><div><h2>Team access</h2><p>Invited users receive an email sign-in link and set their own password. Start <code>npm run auth-link-helper</code> before copying links or removing Firebase sign-in accounts.</p></div><button id="reload-users" class="button button-secondary" type="button">Refresh</button></div><div id="managed-users-content" class="user-management-content"><div class="table-loading"><span class="spinner"></span>Loading users…</div></div></section>`;
   document.querySelector("#add-user-button").addEventListener("click", () => openUserEditor());
   document.querySelector("#reload-users").addEventListener("click", refreshManagedUsers);
   await refreshManagedUsers();
@@ -989,6 +1028,7 @@ function openUserEditor(user = null) {
       <label class="user-editor-email">${user ? "Email address" : "User email address"}<input name="email" type="email" autocomplete="email" value="${escapeHtml(user?.email ?? "")}" ${user ? "readonly" : "required"} placeholder="name@business.com"></label>
       <div class="home-access-note"><strong>Home is always available</strong><span>Each summary figure appears only when its source-register access is granted.</span></div>
       <div class="home-access-note"><strong>Business Dashboard access includes financial data</strong><span>It grants read access to source registers and lets the user edit dashboard capital entries and manual values.</span></div>
+      <div class="home-access-note"><strong>Order visibility is separate from Order Management</strong><span>Grant “View all orders” to let this user see orders created by other salespeople. Without it, they can see only their own orders.</span></div>
       <fieldset class="user-access-fieldset"><legend>Register page permissions</legend><div class="user-access-checkbox-grid">${USER_MANAGEABLE_PAGES.map((page) => `<label class="user-access-option"><input type="checkbox" data-access-page="${escapeHtml(page.id)}" ${(user?.allowedPages ?? []).includes(page.id) ? "checked" : ""}><span>${escapeHtml(page.label)}</span></label>`).join("")}</div></fieldset>
       <p id="user-editor-error" class="error-message" role="alert"></p>
       <div class="modal-actions"><button type="button" class="button button-secondary" data-close-user-editor>Cancel</button><button type="submit" class="button button-primary">${user ? "Save access" : "Create invitation"}</button></div>
@@ -1060,32 +1100,38 @@ async function sendUserSetupLink(user) {
   }
 }
 
+async function requestLocalAuthHelper(route, payload) {
+  if (!auth.currentUser) throw new Error("Sign in as the owner and retry.");
+  const idToken = await getIdToken(auth.currentUser);
+  let response;
+  try {
+    response = await fetch(`http://127.0.0.1:38761${route}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new Error("The local account helper is not reachable. Start `npm run auth-link-helper` in the project folder and retry.");
+  }
+  const result = await response.json();
+  if (!response.ok) {
+    throw new Error(result.error ?? `The local helper returned status ${response.status}.`);
+  }
+  return result;
+}
+
 async function copyUserActionLink(user, button) {
   if (!state.isOwner || !user?.email || user.status !== "active") return;
   button.disabled = true;
   try {
-    if (!auth.currentUser) throw new Error("Sign in as the owner and retry.");
-    const idToken = await getIdToken(auth.currentUser);
-    let response;
-    try {
-      response = await fetch("http://127.0.0.1:38761/api/copy-auth-link", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          email: user.email,
-          type: user.passwordSetupComplete ? "reset" : "setup",
-        }),
-      });
-    } catch {
-      throw new Error("The local link helper is not reachable. Start `npm run auth-link-helper` in the project folder and retry.");
-    }
-    const result = await response.json();
-    if (!response.ok || result.copied !== true) {
-      throw new Error(result.error ?? `The local helper returned status ${response.status}.`);
-    }
+    const result = await requestLocalAuthHelper("/api/copy-auth-link", {
+      email: user.email,
+      type: user.passwordSetupComplete ? "reset" : "setup",
+    });
+    if (result.copied !== true) throw new Error("The local helper did not confirm that the link was copied.");
     const linkType = result.type === "reset" ? "Password reset link" : "Setup link";
     showToast(`${linkType} copied for ${user.email}. No email was sent.`);
   } catch (error) {
@@ -1114,15 +1160,33 @@ async function toggleManagedUser(user, button) {
 }
 
 async function deleteManagedUser(user, button) {
-  if (!user?.email || !window.confirm(`Remove ${user.email} from this ERP? Their Firebase Authentication account will remain, but they will lose access to business data.`)) return;
+  if (!state.isOwner || !user?.email || !window.confirm(
+    `Remove ${user.email}? This revokes ERP access and deletes their Firebase sign-in account. The local account helper must be running.`,
+  )) return;
   button.disabled = true;
+  let accessRevoked = false;
+  let authAccountDeleted = false;
   try {
+    await updateDoc(doc(db, "user_access", user.email), {
+      status: "inactive",
+      updatedAt: serverTimestamp(),
+    });
+    accessRevoked = true;
+    const result = await requestLocalAuthHelper("/api/delete-auth-account", { email: user.email });
+    if (result.deleted !== true) throw new Error("The local helper did not confirm that the Firebase account was deleted.");
+    authAccountDeleted = true;
     await deleteDoc(doc(db, "user_access", user.email));
-    showToast(`Removed ERP access for ${user.email}.`);
+    showToast(`Removed ${user.email} and deleted their Firebase sign-in account.`);
     await refreshManagedUsers();
   } catch (error) {
     button.disabled = false;
-    showToast(`Could not remove ERP access: ${error.message}`, true);
+    if (accessRevoked) await refreshManagedUsers();
+    const message = !accessRevoked
+      ? `Could not revoke ERP access for ${user.email}: ${error.message}`
+      : authAccountDeleted
+        ? `ERP access and Firebase sign-in are revoked, but the user record could not be removed: ${error.message}`
+        : `ERP access is revoked, but the Firebase sign-in account could not be deleted: ${error.message}. The user record is inactive; start the local helper and retry Remove.`;
+    showToast(message, true);
   }
 }
 
@@ -1484,12 +1548,15 @@ async function ensureSalesRegisterSchema(existingHeaders) {
       cells[indexes.saleId] = generateSaleId(dateValue, indexes.customer >= 0 ? cells[indexes.customer] : "");
     }
     const updatedCells = withCalculatedSaleAmounts(cells, indexes);
-    if (JSON.stringify(updatedCells) !== JSON.stringify(oldCells)) changedRows.push({ ref: row.ref, cells: updatedCells });
+    const saleId = String(updatedCells[indexes.saleId] ?? "").trim();
+    if (JSON.stringify(updatedCells) !== JSON.stringify(oldCells) || row.data().saleId !== saleId) {
+      changedRows.push({ ref: row.ref, cells: updatedCells, saleId });
+    }
   });
   if (headersChanged || changedRows.length) {
     const batch = writeBatch(db);
     const updatedAt = new Date().toISOString();
-    changedRows.forEach(({ ref, cells }) => batch.update(ref, { cells, updatedAt }));
+    changedRows.forEach(({ ref, cells, saleId }) => batch.update(ref, { cells, saleId, updatedAt }));
     if (headersChanged) batch.set(doc(db, "sheets", "sales"), { headers, updatedAt }, { merge: true });
     await batch.commit();
   }
@@ -2138,6 +2205,152 @@ function nextRowOrder() {
     ? state.rows.filter((row) => row.id !== state.pinnedProductRowId)
     : state.rows;
   return Math.max(-1, ...rows.map((row) => numericValue(row.order))) + 1;
+}
+
+async function loadSalesPrerequisites(saleDate) {
+  const date = previousSalesPrerequisiteDate(saleDate);
+  if (!date) throw new Error("Enter a valid Sale Date before checking prior-day records.");
+  const [productionHeaders, productionRows, usageHeaders, usageRows] = await Promise.all([
+    fetchHeaders("production"),
+    fetchRows("production"),
+    fetchHeaders("material_usage"),
+    fetchRows("material_usage"),
+  ]);
+  return {
+    date,
+    missing: {
+      production: !registerHasEntryForDate(
+        productionHeaders,
+        productionRows,
+        date,
+        ["production date", "date"],
+      ),
+      materialUsage: !registerHasEntryForDate(
+        usageHeaders,
+        usageRows,
+        date,
+        ["usage date", "date"],
+      ),
+    },
+    productionHeaders,
+    productionRows,
+    usageHeaders,
+    usageRows,
+  };
+}
+
+function nextOrderForRows(rows) {
+  return Math.max(-1, ...rows.map((row) => numericValue(row.order))) + 1;
+}
+
+function zeroPrerequisiteRow({
+  headers,
+  date,
+  dateIndex,
+  quantityIndex,
+  entryIndex,
+  entry,
+  categoryIndex = -1,
+  category = "",
+  unitIndex = -1,
+  unit = "",
+  noteIndex = -1,
+  type,
+  order,
+  updatedAt,
+}) {
+  const cells = headers.map(() => "");
+  cells[dateIndex] = date;
+  cells[quantityIndex] = 0;
+  cells[entryIndex] = entry;
+  if (categoryIndex >= 0) cells[categoryIndex] = category;
+  if (unitIndex >= 0) cells[unitIndex] = unit;
+  if (noteIndex >= 0) cells[noteIndex] = "Zero-quantity prerequisite placeholder";
+  return {
+    cells,
+    order,
+    recordDate: date,
+    updatedAt,
+    salesPrerequisitePlaceholder: true,
+    placeholderType: type,
+    placeholderEntry: entry,
+    placeholderCategory: category,
+    placeholderUnit: unit,
+  };
+}
+
+async function createMissingSalesPrerequisites(saleDate) {
+  const prerequisite = await loadSalesPrerequisites(saleDate);
+  const { date, missing } = prerequisite;
+  if (!missing.production && !missing.materialUsage) return;
+
+  const batch = writeBatch(db);
+  const updatedAt = new Date().toISOString();
+  if (missing.production) {
+    const productOptions = await fetchProductMasterOptions();
+    const headers = prerequisite.productionHeaders;
+    const dateIndex = salesRegisterDateColumnIndex(headers, ["production date", "date"]);
+    const productIndex = findColumn(headers, ["product name", "product"]);
+    const quantityIndex = findColumn(headers, ["quantity", "cases"]);
+    if ([dateIndex, productIndex, quantityIndex].some((index) => index < 0)) {
+      throw new Error("Production needs a date, product, and quantity column before a zero placeholder can be created.");
+    }
+    const row = zeroPrerequisiteRow({
+      headers,
+      date,
+      dateIndex,
+      quantityIndex,
+      entryIndex: productIndex,
+      entry: productOptions[0],
+      noteIndex: findColumn(headers, ["shift lead", "remarks", "notes"]),
+      type: "production",
+      order: nextOrderForRows(prerequisite.productionRows),
+      updatedAt,
+    });
+    batch.set(doc(collection(db, "sheets", "production", "rows")), row);
+  }
+  if (missing.materialUsage) {
+    const headers = prerequisite.usageHeaders;
+    const dateIndex = salesRegisterDateColumnIndex(headers, ["usage date", "date"]);
+    const materialIndex = findColumn(headers, ["material"]);
+    const categoryIndex = findColumn(headers, ["category"]);
+    const quantityIndex = findColumn(headers, ["quantity", "material used", "material usage"]);
+    if ([dateIndex, materialIndex, categoryIndex, quantityIndex].some((index) => index < 0)) {
+      throw new Error("Material Usage needs a date, material, category, and quantity column before a zero placeholder can be created.");
+    }
+    const unitIndex = findColumn(headers, ["unit"]);
+    const template = prerequisite.usageRows.find((row) =>
+      row.salesPrerequisitePlaceholder !== true
+      && String(row.cells?.[materialIndex] ?? "").trim()
+      && String(row.cells?.[categoryIndex] ?? "").trim(),
+    );
+    const material = normalizeRawMaterialName(template?.cells?.[materialIndex] || "Zero-quantity placeholder");
+    const category = String(template?.cells?.[categoryIndex] ?? "").trim() || "Zero-quantity placeholder";
+    const unit = String(template?.cells?.[unitIndex] ?? "").trim();
+    const row = zeroPrerequisiteRow({
+      headers,
+      date,
+      dateIndex,
+      quantityIndex,
+      entryIndex: materialIndex,
+      entry: material,
+      categoryIndex,
+      category,
+      unitIndex,
+      unit,
+      noteIndex: findColumn(headers, ["remarks", "notes"]),
+      type: "material_usage",
+      order: nextOrderForRows(prerequisite.usageRows),
+      updatedAt,
+    });
+    batch.set(doc(collection(db, "sheets", "material_usage", "rows")), row);
+  }
+  await batch.commit();
+
+  const verified = await loadSalesPrerequisites(saleDate);
+  if (verified.missing.production || verified.missing.materialUsage) {
+    throw new Error("The zero-quantity records were created, but the prior-day check still finds a missing register entry. Refresh and retry.");
+  }
 }
 
 function stopProductStockSync() {
@@ -3612,12 +3825,17 @@ function renderCurrentFreezeControl() {
 }
 
 const REPORT_OPTIONS = {
-  sales: ["Sales by product", "Sales by customer", "Sales by sales person", "Top 5 sales", "Top 5 credits"],
+  sales: ["Sales by date", "Sales by product", "Sales by customer", "Sales by sales person", "Top 5 sales"],
   production: ["Production by product", "Production by shift lead"],
-  material_usage: ["Material usage by material", "Material usage by category"],
+  material_usage: ["Preform efficiency by month", "Material usage by material", "Material usage by category"],
   expenses: ["Expenses by type", "Expenses by vendor"],
   material_purchase: ["Purchases by material", "Purchases by vendor"],
-  credits: ["Top 5 credits"],
+  credits: [
+    "Top 5 credits",
+    "Credit, no sale in 10 days",
+    "Credit above average sale value",
+    "Red-flagged: no sale in 30 days",
+  ],
 };
 
 const EXPORT_SHEET_IDS = [
@@ -3735,6 +3953,10 @@ async function openReportsView() {
           <label class="search-box"><span>⌕</span><input id="report-search" type="search" placeholder="Search report…"></label>
         </div>
       </div>
+      <div class="report-sort-controls">
+        <label>Sort by<select id="report-sort-column"><option value="">Report order</option></select></label>
+        <label>Direction<select id="report-sort-direction"><option value="desc" selected>Descending</option><option value="asc">Ascending</option></select></label>
+      </div>
       <div id="report-results" class="report-results"><div class="table-loading"><span class="spinner"></span>Preparing report…</div></div>
     </section>`;
 
@@ -3792,7 +4014,31 @@ async function openReportsView() {
   });
   const pageSelect = page.querySelector("#report-page");
   const typeSelect = page.querySelector("#report-type");
+  const sortColumnSelect = page.querySelector("#report-sort-column");
+  const sortDirectionSelect = page.querySelector("#report-sort-direction");
   let currentReportOutput = null;
+  let currentReportData = null;
+  const renderReport = () => {
+    if (!currentReportData) return;
+    const columnValue = sortColumnSelect.value;
+    const rows = columnValue === ""
+      ? currentReportData.rows
+      : sortReportRows(currentReportData, Number(columnValue), sortDirectionSelect.value);
+    currentReportOutput = { ...currentReportData, rows };
+    const numeric = new Set(currentReportData.numericColumns);
+    page.querySelector("#report-results").innerHTML = `
+      <div class="report-table-wrap"><table class="report-table">
+        <thead><tr>${currentReportData.headers.map((header) => `<th>${escapeHtml(header)}</th>`).join("")}</tr></thead>
+        <tbody>${rows.length ? rows.map((row) => `<tr>${row.map((value, index) => `<td class="${[numeric.has(index) ? "numeric-cell" : "", value === "RED FLAG" ? "report-risk-flag" : ""].filter(Boolean).join(" ")}">${escapeHtml(numeric.has(index) && typeof value === "number" ? value.toLocaleString("en-IN", { maximumFractionDigits: 3 }) : value)}</td>`).join("")}</tr>`).join("") : `<tr><td colspan="${currentReportData.headers.length}">No report rows found.</td></tr>`}</tbody>
+      </table></div>`;
+  };
+  const updateSortColumns = (headers) => {
+    const selectedOption = sortColumnSelect.selectedOptions[0];
+    const selectedHeader = sortColumnSelect.value === "" ? "" : selectedOption?.textContent ?? "";
+    const selectedIndex = selectedHeader ? headers.indexOf(selectedHeader) : -1;
+    sortColumnSelect.innerHTML = `<option value="">Report order</option>${headers.map((header, index) => `<option value="${index}">${escapeHtml(header)}</option>`).join("")}`;
+    sortColumnSelect.value = selectedIndex >= 0 ? String(selectedIndex) : "";
+  };
   const updateReportTypes = () => {
     const options = REPORT_OPTIONS[pageSelect.value] ?? [];
     typeSelect.innerHTML = options.map((option) => `<option value="${escapeHtml(option)}">${escapeHtml(option)}</option>`).join("");
@@ -3805,36 +4051,55 @@ async function openReportsView() {
     const selectedPage = pageSelect.value;
     const reportType = typeSelect.value;
     try {
-      const sourceSheets = {
-        sales: ["sales", "sales"],
-        production: ["production", "production"],
-        material_usage: ["material_usage", "material_usage"],
-        expenses: ["expenses", "expenses"],
-        material_purchase: ["material_purchase", "material_purchase"],
-        credits: ["credits", "credits"],
-      };
-      const [primarySheet] = sourceSheets[selectedPage] ?? [selectedPage];
-      const [salesHeaders, productionHeaders, usageHeaders, purchaseHeaders, expenseHeaders, creditHeaders] = await Promise.all([
+      const [salesHeaders, productionHeaders, usageHeaders, purchaseHeaders, expenseHeaders] = await Promise.all([
         fetchHeaders("sales"),
         fetchHeaders("production"),
         fetchHeaders("material_usage"),
         fetchHeaders("material_purchase"),
         fetchHeaders("expenses"),
-        fetchHeaders("credits"),
       ]);
-      const [salesRows, productionRows, usageRows, purchaseRows, expenseRows, creditRows] = await Promise.all([
+      const [salesRows, productionRows, usageRows, purchaseRows, expenseRows] = await Promise.all([
         fetchRows("sales"),
         fetchRows("production"),
         fetchRows("material_usage"),
         fetchRows("material_purchase"),
         fetchRows("expenses"),
-        fetchRows("credits"),
       ]);
+      let creditHeaders = [];
+      let creditRows = [];
+      if (selectedPage === "credits") {
+        const [customerHeaders, customerRows, oldCreditHeaders, oldCreditRows] = await Promise.all([
+          fetchHeaders("customer_master"),
+          fetchRows("customer_master"),
+          fetchHeaders("old_credits"),
+          fetchRows("old_credits"),
+        ]);
+        const oldCreditMigration = normalizeOldCreditsHeaders(oldCreditHeaders);
+        const normalizedOldCreditRows = oldCreditRows.map((row) => ({
+          ...row,
+          cells: withCalculatedRemainingCredit(
+            oldCreditMigration.sourceIndexes.map((index) =>
+              index < 0 ? "" : row.cells?.[index] ?? "",
+            ),
+            { totalCredit: 1, receivedAmount: 2, remainingCredit: 3 },
+          ),
+        }));
+        creditHeaders = ["Customer", "Old Credit", "New Credit", "Total Credit", "Credit Status"];
+        creditRows = buildCreditsSummary({
+          customerHeaders,
+          customerRows,
+          salesHeaders,
+          salesRows,
+          oldCreditHeaders: oldCreditMigration.headers,
+          oldCreditRows: normalizedOldCreditRows,
+        });
+      }
       const report = buildCrossLinkedReport({
         page: selectedPage,
         reportType,
         dateFrom,
         dateTo,
+        asOfDate: localBusinessDate(),
         search,
         salesHeaders,
         salesRows,
@@ -3849,19 +4114,15 @@ async function openReportsView() {
         creditHeaders,
         creditRows,
       });
-      currentReportOutput = {
+      currentReportData = {
         ...report,
         page: selectedPage,
         reportType,
         dateFrom,
         dateTo,
       };
-      const numeric = new Set(report.numericColumns);
-      page.querySelector("#report-results").innerHTML = `
-        <div class="report-table-wrap"><table class="report-table">
-          <thead><tr>${report.headers.map((header) => `<th>${escapeHtml(header)}</th>`).join("")}</tr></thead>
-          <tbody>${report.rows.length ? report.rows.map((row) => `<tr>${row.map((value, index) => `<td class="${numeric.has(index) ? "numeric-cell" : ""}">${escapeHtml(numeric.has(index) && typeof value === "number" ? value.toLocaleString("en-IN", { maximumFractionDigits: 3 }) : value)}</td>`).join("")}</tr>`).join("") : `<tr><td colspan="${report.headers.length}">No report rows found.</td></tr>`}</tbody>
-        </table></div>`;
+      updateSortColumns(report.headers);
+      renderReport();
     } catch (error) {
       page.querySelector("#report-results").innerHTML = `<div class="empty-state"><h3>Report unavailable</h3><p>${escapeHtml(error.message)}</p></div>`;
     }
@@ -3871,7 +4132,702 @@ async function openReportsView() {
     page.querySelector(`#${id}`).addEventListener("input", refreshReport),
   );
   typeSelect.addEventListener("change", refreshReport);
+  sortColumnSelect.addEventListener("change", renderReport);
+  sortDirectionSelect.addEventListener("change", renderReport);
   updateReportTypes();
+}
+
+function currentOrderUserEmail() {
+  return String(state.user?.email ?? "").trim().toLowerCase();
+}
+
+function orderPageHeading(id, label, description) {
+  state.sheetId = id;
+  state.sheetName = label;
+  setActiveNav(id);
+  document.querySelector("#crumb-current").textContent = label;
+  document.querySelector("#add-row-button").hidden = true;
+  document.querySelector("#page-content").innerHTML = `
+    <div class="page-heading sheet-heading">
+      <div><p class="eyebrow">CUSTOMER ORDERS</p><h1>${escapeHtml(label)}</h1><p class="muted">${escapeHtml(description)}</p></div>
+    </div>`;
+  return document.querySelector("#page-content");
+}
+
+function orderLineSummary(order) {
+  return (Array.isArray(order.lines) ? order.lines : [])
+    .map((line) => `${escapeHtml(line.product)} × ${escapeHtml(line.quantity)} @ ${numericValue(line.pricePerCase).toLocaleString("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 })}/case`)
+    .join("<br>");
+}
+
+function orderTotal(order) {
+  return (Array.isArray(order.lines) ? order.lines : [])
+    .reduce((total, line) => total + numericValue(line.quantity) * numericValue(line.pricePerCase), 0);
+}
+
+function orderSort(left, right) {
+  return String(left.deliveryDate ?? "").localeCompare(String(right.deliveryDate ?? ""))
+    || String(left.orderDate ?? "").localeCompare(String(right.orderDate ?? ""))
+    || left.id.localeCompare(right.id);
+}
+
+function renderOrderTable(orders, actions, emptyMessage) {
+  if (!orders.length) return `<div class="order-empty-state">${escapeHtml(emptyMessage)}</div>`;
+  return `<div class="order-table-wrap"><table class="order-table">
+    <thead><tr><th>Order</th><th>Customer</th><th>Products · quantity · rate</th><th>Sales person</th><th>Order date</th><th>Delivery date</th><th>Order value</th><th>Status</th><th>Action</th></tr></thead>
+    <tbody>${orders.map((order) => {
+      const orderId = escapeHtml(order.id.slice(0, 8).toUpperCase());
+      const status = String(order.status ?? "pending");
+      const action = actions(order);
+      return `<tr>
+        <td><strong>${orderId}</strong></td>
+        <td>${escapeHtml(order.customer)}</td>
+        <td>${orderLineSummary(order)}</td>
+        <td>${escapeHtml(order.createdByName ?? order.createdBy)}</td>
+        <td>${escapeHtml(order.orderDate)}</td>
+        <td>${escapeHtml(order.deliveryDate)}</td>
+        <td class="order-value">${orderTotal(order).toLocaleString("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 })}</td>
+        <td><span class="order-status order-status-${escapeHtml(status)}">${escapeHtml(status)}</span></td>
+        <td class="order-actions">${action || "—"}</td>
+      </tr>`;
+    }).join("")}</tbody>
+  </table></div>`;
+}
+
+function renderOrderEntryList(container, orders) {
+  const canEdit = (order) => order.status === "pending"
+    && order.createdBy === currentOrderUserEmail();
+  container.innerHTML = renderOrderTable(
+    [...orders].sort((left, right) => String(right.orderDate).localeCompare(String(left.orderDate))),
+    (order) => canEdit(order)
+      ? `<button class="text-button" type="button" data-edit-order="${escapeHtml(order.id)}">Edit</button><button class="text-button order-delete-action" type="button" data-delete-order="${escapeHtml(order.id)}">Delete</button>`
+      : "",
+    "No orders created yet.",
+  );
+  container.querySelectorAll("[data-edit-order]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const order = orders.find((item) => item.id === button.dataset.editOrder);
+      if (order) openOrderEditor(order);
+    });
+  });
+  container.querySelectorAll("[data-delete-order]").forEach((button) => {
+    button.addEventListener("click", () => deletePendingOrder(button.dataset.deleteOrder));
+  });
+}
+
+async function openOrderEntryPage() {
+  stopSheetListener();
+  const canSeeAllOrders = state.isOwner || state.allowedPages.includes("view_all_orders");
+  const page = orderPageHeading("order_entry", "Create Orders", "Create and track your orders. Submitted orders can be changed only until they are accepted.");
+  page.querySelector(".page-heading").insertAdjacentHTML("beforeend", '<button id="create-order" class="button button-primary" type="button">＋ Create order</button>');
+  page.insertAdjacentHTML("beforeend", `
+    <section class="panel order-panel">
+      <div class="order-section-heading"><div><p class="eyebrow">${canSeeAllOrders ? "ALL ORDERS" : "MY ORDERS"}</p><h2>${canSeeAllOrders ? "Orders visible to you" : "Orders created"}</h2></div><span class="muted">Pending orders can be edited or deleted by their creator before acceptance.</span></div>
+      <div id="my-order-list" class="order-list-content"><div class="table-loading"><span class="spinner"></span>Loading orders…</div></div>
+    </section>`);
+  page.querySelector("#create-order").addEventListener("click", () => openOrderEditor());
+
+  const orderQuery = canSeeAllOrders
+    ? collection(db, "orders")
+    : query(collection(db, "orders"), where("createdBy", "==", currentOrderUserEmail()));
+  state.unsubscribe = onSnapshot(orderQuery, (snapshot) => {
+    if (state.sheetId !== "order_entry") return;
+    const orders = snapshot.docs.map((item) => ({ id: item.id, ...item.data() }));
+    renderOrderEntryList(page.querySelector("#my-order-list"), orders);
+  }, (error) => {
+    const container = page.querySelector("#my-order-list");
+    if (container) container.innerHTML = `<div class="order-error">Orders could not be loaded: ${escapeHtml(error.message)}</div>`;
+  });
+}
+
+function renderOrderManagement(page, orders) {
+  const dateField = page.querySelector("#order-date-field").value;
+  const dateFrom = page.querySelector("#order-date-from").value;
+  const dateTo = page.querySelector("#order-date-to").value;
+  let filteredOrders;
+  try {
+    filteredOrders = filterOrdersByDate(orders, dateField, dateFrom, dateTo);
+  } catch (error) {
+    page.querySelector("#order-management-content").innerHTML =
+      `<div class="order-error">${escapeHtml(error.message)}</div>`;
+    return;
+  }
+  const today = localBusinessDate();
+  const dueToday = orders.filter((order) =>
+    ["pending", "accepted"].includes(order.status) && order.deliveryDate === today,
+  ).sort(orderSort);
+  const dueTodayIds = new Set(dueToday.map((order) => order.id));
+  const pending = filteredOrders.filter((order) =>
+    order.status === "pending" && !dueTodayIds.has(order.id),
+  ).sort(orderSort);
+  const scheduled = filteredOrders.filter((order) =>
+    order.status === "accepted" && !dueTodayIds.has(order.id),
+  ).sort(orderSort);
+  const history = filteredOrders.filter((order) => ["cancelled", "dispatched"].includes(order.status))
+    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
+  page.querySelector("#order-management-content").innerHTML = `
+    <section class="panel order-panel">
+      <div class="order-section-heading"><div><p class="eyebrow">TODAY</p><h2>Orders due today</h2></div><span class="muted">${dueToday.length} due today</span></div>
+      ${renderOrderTable(dueToday, (order) => order.status === "pending"
+        ? `<button class="button button-secondary order-action-button" type="button" data-accept-order="${escapeHtml(order.id)}">Accept</button><button class="text-button order-delete-action" type="button" data-cancel-order="${escapeHtml(order.id)}">Cancel</button>`
+        : `<span class="order-due-label">Due today</span><button class="button button-primary order-action-button" type="button" data-dispatch-order="${escapeHtml(order.id)}">Dispatch</button><button class="text-button order-delete-action" type="button" data-cancel-order="${escapeHtml(order.id)}">Cancel</button>`,
+      "No orders are due today.")}
+    </section>
+    <section class="panel order-panel">
+      <div class="order-section-heading"><div><p class="eyebrow">REVIEW</p><h2>Awaiting acceptance</h2></div><span class="muted">${pending.length} pending</span></div>
+      ${renderOrderTable(pending, (order) =>
+        `<button class="button button-secondary order-action-button" type="button" data-accept-order="${escapeHtml(order.id)}">Accept</button><button class="text-button order-delete-action" type="button" data-cancel-order="${escapeHtml(order.id)}">Cancel</button>`,
+      "No orders are waiting for acceptance.")}
+    </section>
+    <section class="panel order-panel">
+      <div class="order-section-heading"><div><p class="eyebrow">DELIVERY SCHEDULE</p><h2>Accepted orders</h2></div><span class="muted">Due dates are highlighted; overdue orders remain dispatchable.</span></div>
+      ${renderOrderTable(scheduled, (order) => {
+        const due = String(order.deliveryDate ?? "") <= today;
+        const deliveryStatus = String(order.deliveryDate ?? "") < today ? "Overdue" : "Due today";
+        return `${due ? `<span class="order-due-label">${deliveryStatus}</span><button class="button button-primary order-action-button" type="button" data-dispatch-order="${escapeHtml(order.id)}">Dispatch</button>` : '<span class="order-upcoming-label">Scheduled</span>'}<button class="text-button order-delete-action" type="button" data-cancel-order="${escapeHtml(order.id)}">Cancel</button>`;
+      }, "No accepted orders are scheduled.")}
+    </section>
+    <section class="panel order-panel">
+      <div class="order-section-heading"><div><p class="eyebrow">HISTORY</p><h2>Dispatched and cancelled</h2></div></div>
+      ${renderOrderTable(history, () => "", "No completed or cancelled orders yet.")}
+    </section>`;
+  page.querySelectorAll("[data-accept-order]").forEach((button) => {
+    button.addEventListener("click", () => updateOrderStatus(button.dataset.acceptOrder, "accepted"));
+  });
+  page.querySelectorAll("[data-cancel-order]").forEach((button) => {
+    button.addEventListener("click", () => cancelOrder(button.dataset.cancelOrder));
+  });
+  page.querySelectorAll("[data-dispatch-order]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const order = orders.find((item) => item.id === button.dataset.dispatchOrder);
+      if (order) openOrderDispatchForm(order);
+    });
+  });
+}
+
+async function openOrderManagementPage() {
+  stopSheetListener();
+  const page = orderPageHeading("order_management", "Order Management", "Accept orders, cancel when necessary, and dispatch accepted orders on their delivery date.");
+  page.insertAdjacentHTML("beforeend", `
+    <section class="panel order-filter-panel" aria-label="Order date filters">
+      <label>Date field<select id="order-date-field"><option value="deliveryDate">Delivery date</option><option value="orderDate">Order date</option></select></label>
+      <label>From date<input id="order-date-from" type="date"></label>
+      <label>To date<input id="order-date-to" type="date"></label>
+      <button id="clear-order-dates" class="button button-secondary" type="button">Clear dates</button>
+      <span class="muted">The due-today block always shows today’s active deliveries.</span>
+    </section>
+    <div id="order-management-content" class="order-management-content"><div class="table-loading"><span class="spinner"></span>Loading orders…</div></div>`);
+  const ordersQuery = state.isOwner || state.allowedPages.includes("view_all_orders")
+    ? collection(db, "orders")
+    : query(collection(db, "orders"), where("createdBy", "==", currentOrderUserEmail()));
+  let currentOrders = [];
+  const refreshOrders = () => renderOrderManagement(page, currentOrders);
+  page.querySelector("#order-date-field").addEventListener("change", refreshOrders);
+  ["order-date-from", "order-date-to"].forEach((id) =>
+    page.querySelector(`#${id}`).addEventListener("input", refreshOrders),
+  );
+  page.querySelector("#clear-order-dates").addEventListener("click", () => {
+    page.querySelector("#order-date-field").value = "deliveryDate";
+    page.querySelector("#order-date-from").value = "";
+    page.querySelector("#order-date-to").value = "";
+    refreshOrders();
+  });
+  state.unsubscribe = onSnapshot(ordersQuery, (snapshot) => {
+    if (state.sheetId !== "order_management") return;
+    currentOrders = snapshot.docs.map((item) => ({ id: item.id, ...item.data() }));
+    refreshOrders();
+  }, (error) => {
+    const container = page.querySelector("#order-management-content");
+    if (container) container.innerHTML = `<div class="order-error">Orders could not be loaded: ${escapeHtml(error.message)}</div>`;
+  });
+}
+
+async function fetchOrderFormData() {
+  const [customerHeaders, customerRows, productHeaders, productRows, productMetadata] = await Promise.all([
+    fetchHeaders("customer_master"),
+    fetchRows("customer_master"),
+    fetchHeaders("product_master"),
+    fetchRows("product_master"),
+    getDoc(doc(db, "sheets", "product_master")),
+  ]);
+  const customerNameIndex = findColumn(customerHeaders, ["name", "customer"]);
+  const productNameIndex = findColumn(productHeaders, ["name", "product"]);
+  if (customerNameIndex < 0) throw new Error("Customer Master is missing its customer name column.");
+  if (productNameIndex < 0) throw new Error("Product Master is missing its product name column.");
+  const summaryRowId = productMetadata.exists() ? productMetadata.data().pinnedRowId : "";
+  const validProducts = productRows.filter((row) =>
+    row.id !== summaryRowId && productKey(row.cells?.[productNameIndex]) !== "total finished goods",
+  );
+  const products = uniqueMasterValues(validProducts, productNameIndex).map((name) => ({ name }));
+  if (!products.length) throw new Error("Product Master has no available products.");
+  return {
+    customerHeaders,
+    customerRows,
+    customerNameIndex,
+    customers: uniqueMasterValues(customerRows, customerNameIndex),
+    products,
+  };
+}
+
+function renderOrderLines(lines) {
+  return lines.map((line, index) => `
+    <div class="order-line" data-order-line="${index}">
+      <label class="order-product-field">Product
+        <input type="search" list="order-product-options" data-order-product="${index}" value="${escapeHtml(line.product ?? "")}" required autocomplete="off" placeholder="Search products">
+      </label>
+      <label>Quantity (cases)
+        <input type="number" min="0.01" step="any" data-order-quantity="${index}" value="${escapeHtml(line.quantity ?? "")}" required>
+      </label>
+      <label>Price per case
+        <input type="number" min="0" step="any" data-order-price="${index}" value="${escapeHtml(line.pricePerCase ?? "")}" required>
+      </label>
+      <button class="icon-button order-remove-line" type="button" data-remove-order-line="${index}" aria-label="Remove product line" ${lines.length <= 1 ? "disabled" : ""}>×</button>
+    </div>`).join("");
+}
+
+async function openOrderEditor(existingOrder = null) {
+  let catalog;
+  try {
+    catalog = await fetchOrderFormData();
+  } catch (error) {
+    showToast(`Could not load order choices: ${error.message}`, true);
+    return;
+  }
+  if (state.sheetId !== "order_entry") return;
+  const today = localBusinessDate();
+  const lines = existingOrder?.lines?.length
+    ? existingOrder.lines.map((line) => ({ ...line }))
+    : [{ product: "", quantity: "", pricePerCase: "" }];
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop order-modal-backdrop";
+  backdrop.innerHTML = `
+    <section class="modal-card order-editor-modal" role="dialog" aria-modal="true" aria-labelledby="order-editor-title">
+      <div class="modal-heading"><div><p class="eyebrow">ORDER ENTRY</p><h2 id="order-editor-title">${existingOrder ? "Edit pending order" : "Create customer order"}</h2><p class="muted">Each product line has its own quantity and price per case.</p></div><button type="button" class="icon-button" data-close-order aria-label="Close">×</button></div>
+      <form id="order-editor-form">
+        <div class="order-editor-topline">
+          <label>Order date<input type="date" value="${escapeHtml(existingOrder?.orderDate ?? today)}" readonly></label>
+          <label>Delivery date<input name="deliveryDate" type="date" min="${escapeHtml(existingOrder?.orderDate ?? today)}" value="${escapeHtml(existingOrder?.deliveryDate ?? "")}" required></label>
+          <label class="order-customer-field">Customer<input name="customer" type="search" list="order-customer-options" value="${escapeHtml(existingOrder?.customer ?? "")}" required autocomplete="off" placeholder="Search customers"><datalist id="order-customer-options">${catalog.customers.map((name) => `<option value="${escapeHtml(name)}"></option>`).join("")}</datalist></label>
+          <button id="order-add-customer" class="button button-secondary" type="button">＋ Add customer</button>
+        </div>
+        <datalist id="order-product-options">${catalog.products.map(({ name }) => `<option value="${escapeHtml(name)}"></option>`).join("")}</datalist>
+        <div class="order-lines-heading"><h3>Products</h3><button id="add-order-line" class="button button-secondary" type="button">＋ Add product</button></div>
+        <div class="order-line-headers" aria-hidden="true"><span>Product</span><span>Quantity (cases)</span><span>Price per case (₹)</span><span></span></div>
+        <div id="order-lines">${renderOrderLines(lines)}</div>
+        <p id="order-form-error" class="error-message" role="alert"></p>
+        <div class="modal-actions"><button type="button" class="button button-secondary" data-close-order>Cancel</button><button type="submit" class="button button-primary">${existingOrder ? "Save changes" : "Submit order"}</button></div>
+      </form>
+    </section>`;
+  document.body.appendChild(backdrop);
+  const form = backdrop.querySelector("#order-editor-form");
+  const productOptions = catalog.products;
+  const lineValues = () => [...backdrop.querySelectorAll("[data-order-line]")].map((line) => ({
+    product: line.querySelector("[data-order-product]").value,
+    quantity: line.querySelector("[data-order-quantity]").value,
+    pricePerCase: line.querySelector("[data-order-price]").value,
+  }));
+  const renderLines = (values) => {
+    backdrop.querySelector("#order-lines").innerHTML = renderOrderLines(values);
+    backdrop.querySelectorAll("[data-remove-order-line]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const current = lineValues();
+        current.splice(Number(button.dataset.removeOrderLine), 1);
+        renderLines(current);
+      });
+    });
+  };
+  renderLines(lines);
+  backdrop.querySelectorAll("[data-close-order]").forEach((button) => button.addEventListener("click", () => backdrop.remove()));
+  backdrop.addEventListener("click", (event) => { if (event.target === backdrop) backdrop.remove(); });
+  backdrop.querySelector("#add-order-line").addEventListener("click", () => {
+    renderLines([...lineValues(), { product: "", quantity: "", pricePerCase: "" }]);
+  });
+  backdrop.querySelector("#order-add-customer").addEventListener("click", () =>
+    openCustomerFromOrder(catalog, backdrop.querySelector('[name="customer"]')),
+  );
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submit = form.querySelector('[type="submit"]');
+    const error = backdrop.querySelector("#order-form-error");
+    error.textContent = "";
+    submit.disabled = true;
+    submit.textContent = existingOrder ? "Saving…" : "Submitting…";
+    try {
+      const customer = form.querySelector('[name="customer"]').value.trim();
+      const selectedCustomer = catalog.customers.find((name) => productKey(name) === productKey(customer));
+      if (!selectedCustomer) throw new Error("Select an existing customer or add them from the customer popup.");
+      const normalizedLines = validateOrderLines(lineValues()).map((line) => {
+        const product = productOptions.find((option) => productKey(option.name) === productKey(line.product));
+        if (!product) throw new Error(`Select a Product Master item for "${line.product}".`);
+        return { ...line, product: product.name };
+      });
+      const orderDate = existingOrder?.orderDate ?? today;
+      const deliveryDate = saleDateInputValue(form.querySelector('[name="deliveryDate"]').value);
+      if (!deliveryDate || deliveryDate < orderDate) {
+        throw new Error("Delivery date must be on or after the order date.");
+      }
+      const update = {
+        customer: selectedCustomer,
+        lines: normalizedLines,
+        deliveryDate,
+        updatedAt: serverTimestamp(),
+      };
+      if (existingOrder) {
+        await updateDoc(doc(db, "orders", existingOrder.id), update);
+        showToast("Pending order updated.");
+      } else {
+        await addDoc(collection(db, "orders"), {
+          ...update,
+          orderDate,
+          status: "pending",
+          createdBy: currentOrderUserEmail(),
+          createdByName: String(state.user?.displayName ?? "").trim() || currentOrderUserEmail(),
+          createdAt: serverTimestamp(),
+        });
+        showToast("Order submitted for acceptance.");
+      }
+      backdrop.remove();
+    } catch (reason) {
+      error.textContent = reason.message;
+      submit.disabled = false;
+      submit.textContent = existingOrder ? "Save changes" : "Submit order";
+    }
+  });
+}
+
+async function openCustomerFromOrder(catalog, customerInput) {
+  const { customerHeaders, customerRows, customerNameIndex } = catalog;
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop order-customer-backdrop";
+  backdrop.innerHTML = `
+    <section class="modal-card order-customer-modal" role="dialog" aria-modal="true" aria-labelledby="order-customer-title">
+      <div class="modal-heading"><div><p class="eyebrow">CUSTOMER MASTER</p><h2 id="order-customer-title">Add customer</h2><p class="muted">This creates a Customer Master entry only; it does not grant access to the Customers page.</p></div><button type="button" class="icon-button" data-close-customer aria-label="Close">×</button></div>
+      <form id="order-customer-form"><div class="order-customer-fields">
+        ${customerHeaders.map((header, index) => {
+          const label = String(header || `Column ${index + 1}`);
+          const normalized = normalizedHeader(label);
+          const type = normalized.includes("date") ? "date" : normalized.includes("email") ? "email" : normalized.includes("phone") || normalized.includes("mobile") ? "tel" : "text";
+          const required = index === customerNameIndex || label.includes("*");
+          return `<label>${escapeHtml(label)}<input type="${type}" data-customer-field="${index}" ${required ? "required" : ""}></label>`;
+        }).join("")}
+      </div><p id="order-customer-error" class="error-message" role="alert"></p>
+      <div class="modal-actions"><button type="button" class="button button-secondary" data-close-customer>Cancel</button><button type="submit" class="button button-primary">Create customer</button></div></form>
+    </section>`;
+  document.body.appendChild(backdrop);
+  backdrop.querySelectorAll("[data-close-customer]").forEach((button) => button.addEventListener("click", () => backdrop.remove()));
+  backdrop.addEventListener("click", (event) => { if (event.target === backdrop) backdrop.remove(); });
+  backdrop.querySelector("#order-customer-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = form.querySelector('[type="submit"]');
+    const error = backdrop.querySelector("#order-customer-error");
+    const cells = customerHeaders.map((_, index) =>
+      form.querySelector(`[data-customer-field="${index}"]`).value.trim(),
+    );
+    const name = cells[customerNameIndex];
+    if (!name) {
+      error.textContent = "Customer name is required.";
+      return;
+    }
+    submit.disabled = true;
+    error.textContent = "";
+    try {
+      const duplicate = customerRows.some((row) =>
+        productKey(row.cells?.[customerNameIndex]) === productKey(name),
+      );
+      if (duplicate) throw new Error("That customer already exists in Customer Master. Select them from the order form.");
+      const order = nextOrderForRows(customerRows);
+      const created = await addDoc(collection(db, "sheets", "customer_master", "rows"), {
+        cells,
+        order,
+        recordDate: "",
+        updatedAt: new Date().toISOString(),
+        orderEntryCreatedBy: currentOrderUserEmail(),
+      });
+      catalog.customers.push(name);
+      catalog.customerRows.push({ id: created.id, cells, order });
+      customerInput.nextElementSibling.innerHTML = catalog.customers
+        .map((customer) => `<option value="${escapeHtml(customer)}"></option>`)
+        .join("");
+      customerInput.value = name;
+      showToast("Customer added to Customer Master.");
+      backdrop.remove();
+    } catch (reason) {
+      error.textContent = reason.message;
+      submit.disabled = false;
+    }
+  });
+}
+
+async function deletePendingOrder(orderId) {
+  if (!window.confirm("Delete this pending order? This cannot be undone.")) return;
+  try {
+    await deleteDoc(doc(db, "orders", orderId));
+    showToast("Pending order deleted.");
+  } catch (error) {
+    showToast(`Could not delete the pending order: ${error.message}`, true);
+  }
+}
+
+async function updateOrderStatus(orderId, status) {
+  try {
+    if (status !== "accepted") throw new Error("Unsupported order status transition.");
+    await updateDoc(doc(db, "orders", orderId), {
+      status,
+      acceptedBy: currentOrderUserEmail(),
+      acceptedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    showToast("Order accepted.");
+  } catch (error) {
+    showToast(`Could not accept the order: ${error.message}`, true);
+  }
+}
+
+async function cancelOrder(orderId) {
+  if (!window.confirm("Cancel this order? The order record will remain in history.")) return;
+  try {
+    await updateDoc(doc(db, "orders", orderId), {
+      status: "cancelled",
+      cancelledBy: currentOrderUserEmail(),
+      cancelledAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    showToast("Order cancelled.");
+  } catch (error) {
+    showToast(`Could not cancel the order: ${error.message}`, true);
+  }
+}
+
+function dispatchExtraSalesFields(headers, indexes) {
+  const known = new Set([
+    ...Object.values(indexes),
+    findColumn(headers, ["product"]),
+    findColumn(headers, ["sales person"]),
+  ].filter((index) => index >= 0));
+  return headers.flatMap((header, index) =>
+    String(header).includes("*") && !known.has(index)
+      ? [{ header: String(header), index }]
+      : [],
+  );
+}
+
+async function openOrderDispatchForm(order) {
+  let salesHeaders;
+  try {
+    salesHeaders = await fetchHeaders("sales");
+    if (!salesHeaders.length) throw new Error("Sales is not initialized. Ask the owner to open Sales before dispatching orders.");
+  } catch (error) {
+    showToast(`Could not prepare Sales fields: ${error.message}`, true);
+    return;
+  }
+  if (state.sheetId !== "order_management") return;
+  const indexes = salesColumnIndices(salesHeaders);
+  const productIndex = findColumn(salesHeaders, ["product"]);
+  const salespersonIndex = findColumn(salesHeaders, ["sales person"]);
+  const requiredIndexes = [
+    indexes.saleDate, indexes.saleId, indexes.customer, productIndex, indexes.quantity,
+    indexes.pricePerCase, indexes.total, indexes.cash, indexes.online, indexes.paidAmount,
+    indexes.remainingAmount, indexes.status, indexes.transport,
+  ];
+  if (requiredIndexes.some((index) => index < 0) || indexes.saleId !== 1) {
+    showToast("Sales is missing required columns or its generated Sale ID is not in column two. Ask the owner to open Sales and verify its schema.", true);
+    return;
+  }
+  const extras = dispatchExtraSalesFields(salesHeaders, indexes);
+  const dispatchDate = localBusinessDate();
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop order-modal-backdrop";
+  backdrop.innerHTML = `
+    <section class="modal-card order-dispatch-modal" role="dialog" aria-modal="true" aria-labelledby="order-dispatch-title">
+      <div class="modal-heading"><div><p class="eyebrow">DISPATCH ORDER</p><h2 id="order-dispatch-title">Create Sales records</h2><p class="muted">This will create one Sales row for each product line.</p></div><button type="button" class="icon-button" data-close-dispatch aria-label="Close">×</button></div>
+      <div class="order-dispatch-summary"><strong>${escapeHtml(order.customer)}</strong><span>Delivery date: ${escapeHtml(order.deliveryDate)}</span><span>Sale Date: ${escapeHtml(dispatchDate)}</span></div>
+      <form id="order-dispatch-form">
+        <div class="order-dispatch-payment-fields">
+          <label>Cash received for order<input name="cash" type="number" min="0" step="0.01" value="0" required></label>
+          <label>Online received for order<input name="online" type="number" min="0" step="0.01" value="0" required></label>
+          <label>Transport<select name="transport"><option value="No" selected>No</option><option value="Yes">Yes</option></select></label>
+        </div>
+        ${extras.length ? `<div class="order-customer-fields">${extras.map(({ header, index }) => {
+          const normalized = normalizedHeader(header);
+          const type = normalized.includes("date") ? "date" : normalized.includes("amount") || normalized.includes("quantity") ? "number" : "text";
+          return `<label>${escapeHtml(header)}<input data-dispatch-extra="${index}" type="${type}" ${type === "number" ? 'min="0" step="any"' : ""} required></label>`;
+        }).join("")}</div>` : ""}
+        <p class="order-dispatch-note">Cash and Online totals are allocated proportionally across product lines. Sales Person is copied from the order creator; totals, balance, and payment status are calculated.</p>
+        <p id="order-dispatch-error" class="error-message" role="alert"></p>
+        <div class="modal-actions"><button type="button" class="button button-secondary" data-close-dispatch>Cancel</button><button type="submit" class="button button-primary">Dispatch and create Sales</button></div>
+      </form>
+    </section>`;
+  document.body.appendChild(backdrop);
+  backdrop.querySelectorAll("[data-close-dispatch]").forEach((button) => button.addEventListener("click", () => backdrop.remove()));
+  backdrop.addEventListener("click", (event) => { if (event.target === backdrop) backdrop.remove(); });
+  backdrop.querySelector("#order-dispatch-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = form.querySelector('[type="submit"]');
+    const error = backdrop.querySelector("#order-dispatch-error");
+    submit.disabled = true;
+    submit.textContent = "Checking records…";
+    error.textContent = "";
+    try {
+      await dispatchAcceptedOrder({
+        order,
+        dispatchDate,
+        salesHeaders,
+        indexes,
+        productIndex,
+        salespersonIndex,
+        extras,
+        cash: form.querySelector('[name="cash"]').value,
+        online: form.querySelector('[name="online"]').value,
+        transport: form.querySelector('[name="transport"]').value,
+        extraValues: extras.map(({ index }) => form.querySelector(`[data-dispatch-extra="${index}"]`).value),
+      });
+      backdrop.remove();
+      showToast("Order dispatched and Sales records created.");
+    } catch (reason) {
+      error.textContent = reason.message;
+      submit.disabled = false;
+      submit.textContent = "Dispatch and create Sales";
+    }
+  });
+}
+
+async function dispatchAcceptedOrder({
+  order,
+  dispatchDate,
+  salesHeaders,
+  indexes,
+  productIndex,
+  salespersonIndex,
+  extras,
+  cash,
+  online,
+  transport,
+  extraValues,
+}) {
+  const lines = validateOrderLines(order.lines);
+  const payments = allocateOrderPayments(lines, cash, online);
+  const prerequisite = await loadSalesPrerequisites(dispatchDate);
+  if (prerequisite.missing.production || prerequisite.missing.materialUsage) {
+    const missing = [
+      prerequisite.missing.production ? "Production" : "",
+      prerequisite.missing.materialUsage ? "Material Usage" : "",
+    ].filter(Boolean).join(" and ");
+    if (!window.confirm(`Yesterday's ${missing} record is missing. Create the required zero-quantity placeholder${missing.includes(" and ") ? "s" : ""} before dispatching?`)) {
+      throw new Error("Dispatch cancelled because the previous-day Sales prerequisites are missing.");
+    }
+    await createMissingSalesPrerequisites(dispatchDate);
+  }
+
+  const saleId = generateSaleId(dispatchDate, order.customer);
+  if (!saleId) throw new Error("A valid dispatch date and customer are required to create the Sale ID.");
+  const lockRef = doc(db, "invoice_locks", saleId);
+  const salesRowRefs = lines.map(() => doc(collection(db, "sheets", "sales", "rows")));
+  const transportValue = saleTransportValue(transport);
+  let transportHeaders = [];
+  let transportIndexes = null;
+  if (transportValue === "Yes") {
+    transportHeaders = await fetchHeaders("transport");
+    transportIndexes = transportColumnIndices(transportHeaders);
+    if (!transportHeaders.length || [transportIndexes.date, transportIndexes.saleId, transportIndexes.party].some((index) => index < 0)) {
+      throw new Error("Transport is not initialized with Sale Date, Sale ID, and Party Name columns.");
+    }
+  }
+  const transportRowRef = transportValue === "Yes"
+    ? doc(collection(db, "sheets", "transport", "rows"))
+    : null;
+  const saleCells = payments.map((line, lineIndex) => {
+    const cells = salesHeaders.map(() => "");
+    cells[indexes.saleDate] = dispatchDate;
+    cells[indexes.saleId] = saleId;
+    cells[indexes.customer] = order.customer;
+    cells[productIndex] = line.product;
+    cells[indexes.quantity] = line.quantity;
+    cells[indexes.pricePerCase] = line.pricePerCase;
+    cells[indexes.cash] = line.cash;
+    cells[indexes.online] = line.online;
+    cells[indexes.transport] = transportValue;
+    if (salespersonIndex >= 0) cells[salespersonIndex] = order.createdByName ?? order.createdBy ?? "";
+    extras.forEach(({ index }, extraIndex) => { cells[index] = extraValues[extraIndex]; });
+    return withCalculatedSaleAmounts(cells, indexes);
+  });
+  const recordDate = dispatchDate;
+  const updatedAt = new Date().toISOString();
+  const rowOrderStart = Date.now() * 100;
+  const saleRows = saleCells.map((cells, index) => ({
+    ref: salesRowRefs[index],
+    row: {
+      cells,
+      order: rowOrderStart + index,
+      recordDate,
+      updatedAt,
+      saleId,
+      invoiceLocked: false,
+      orderId: order.id,
+    },
+  }));
+
+  await runTransaction(db, async (transaction) => {
+    const orderRef = doc(db, "orders", order.id);
+    const orderSnapshot = await transaction.get(orderRef);
+    const lockSnapshot = await transaction.get(lockRef);
+    if (!orderSnapshot.exists() || orderSnapshot.data().status !== "accepted") {
+      throw new Error("This order is no longer accepted for dispatch.");
+    }
+    if (lockSnapshot.exists()) throw new Error("The generated Sale ID is already invoice-locked and cannot receive new rows.");
+
+    let transportRowId = "";
+    let shouldCreateTransport = Boolean(transportRowRef);
+    let transportQuerySnapshot = null;
+    if (transportRowRef) {
+      transportQuerySnapshot = await transaction.get(collection(db, "sheets", "transport", "rows"));
+      const relatedTransport = transportQuerySnapshot.docs.find((item) =>
+        transportIsLinkedToSale(
+          item.data().sourceSaleId,
+          item.data().cells?.[transportIndexes.saleId],
+          saleId,
+        ),
+      );
+      if (relatedTransport) {
+        transportRowId = relatedTransport.id;
+        shouldCreateTransport = false;
+      } else {
+        transportRowId = transportRowRef.id;
+      }
+    }
+    const currentOrder = orderSnapshot.data();
+    transaction.update(orderRef, {
+      status: "dispatched",
+      dispatchedBy: currentOrderUserEmail(),
+      dispatchedAt: serverTimestamp(),
+      saleId,
+      salesRowIds: salesRowRefs.map((ref) => ref.id),
+      transportRowId,
+      updatedAt: serverTimestamp(),
+    });
+    saleRows.forEach(({ ref, row }) => transaction.set(ref, row));
+    if (shouldCreateTransport && transportRowRef && transportIndexes) {
+      const cells = transportHeaders.map(() => "");
+      cells[transportIndexes.date] = dispatchDate;
+      cells[transportIndexes.saleId] = saleId;
+      cells[transportIndexes.party] = currentOrder.customer;
+      if (transportIndexes.serial >= 0) {
+        cells[transportIndexes.serial] = Math.max(0, ...transportQuerySnapshot.docs.map((row) =>
+          numericValue(row.data().cells?.[transportIndexes.serial]),
+        )) + 1;
+      }
+      const nextTransportOrder = Math.max(-1, ...transportQuerySnapshot.docs.map((row) => numericValue(row.data().order))) + 1;
+      transaction.set(transportRowRef, {
+        cells: withCalculatedTransportStatus(cells, transportIndexes),
+        order: nextTransportOrder,
+        recordDate: dispatchDate,
+        updatedAt,
+        sourceSaleId: saleId,
+        orderId: currentOrder.id,
+      });
+    }
+  });
 }
 
 async function openSheet(sheetId) {
@@ -3891,7 +4847,10 @@ async function openSheet(sheetId) {
   state.dateFrom = dateRange.from;
   state.dateTo = dateRange.to;
   state.rows = [];
-  if (sheetId === "credits") state.showActiveCreditsOnly = true;
+  if (sheetId === "credits") {
+    state.showActiveCreditsOnly = true;
+    state.creditSortOrder = "desc";
+  }
   setActiveNav(sheetId);
   document.querySelector("#crumb-current").textContent = state.sheetName;
     const isStaffPage = ["salary_attendance", "attendance", "salary"].includes(sheetId);
@@ -3918,6 +4877,7 @@ async function openSheet(sheetId) {
             <label>To<input id="date-to" type="date" value="${escapeHtml(state.dateTo)}" aria-label="To date"></label>
           </div>` : ""}
           ${sheetId === "credits" ? '<label class="active-credit-filter"><input id="active-credit-filter" type="checkbox" checked><span>Active credits only</span></label>' : ""}
+          ${sheetId === "credits" ? '<label class="credit-sort-filter">Sort by credit<select id="credit-sort-order" aria-label="Sort credits by amount"><option value="desc" selected>Highest first</option><option value="asc">Lowest first</option></select></label>' : ""}
           <label class="search-box"><span>⌕</span><input id="table-search" type="search" placeholder="Search this register…" autocomplete="off"></label>
           ${sheetId === "sales" ? '<button id="generate-sales-invoice" class="button button-secondary" type="button">Generate invoice</button>' : ""}
           ${CSV_EXPORT_SHEET_IDS.has(sheetId) ? '<button id="export-csv" class="button button-secondary" type="button">↓ Export CSV</button>' : ""}
@@ -3961,6 +4921,11 @@ async function openSheet(sheetId) {
     });
     document.querySelector("#active-credit-filter")?.addEventListener("change", (event) => {
       state.showActiveCreditsOnly = event.target.checked;
+      state.page = 0;
+      renderTable();
+    });
+    document.querySelector("#credit-sort-order")?.addEventListener("change", (event) => {
+      state.creditSortOrder = event.target.value;
       state.page = 0;
       renderTable();
     });
@@ -4053,6 +5018,66 @@ async function openSheet(sheetId) {
   }
 }
 
+async function lockSalesInvoice(invoice) {
+  const saleIdIndex = salesColumnIndices(state.headers).saleId;
+  const sourceRows = invoice.sourceRows.filter((row) => typeof row.id === "string" && row.id);
+  if (saleIdIndex < 0 || !sourceRows.length || sourceRows.length !== invoice.sourceRows.length) {
+    throw new Error("The invoice does not contain valid Sales row references.");
+  }
+  if (sourceRows.length > 499) {
+    throw new Error("This invoice has too many Sales rows to lock in one safe operation.");
+  }
+  const currentUser = auth.currentUser;
+  if (!currentUser?.email) throw new Error("Sign in again before issuing this invoice.");
+
+  const lockRef = doc(db, "invoice_locks", invoice.saleId);
+  const rowsCollection = collection(db, "sheets", "sales", "rows");
+  const matchingRows = query(rowsCollection, where("saleId", "==", invoice.saleId));
+  const expectedIds = new Set(sourceRows.map((row) => row.id));
+
+  await runTransaction(db, async (transaction) => {
+    const [lockSnapshot, matchingSnapshot, rowSnapshots] = await Promise.all([
+      transaction.get(lockRef),
+      transaction.get(matchingRows),
+      Promise.all(sourceRows.map((row) =>
+        transaction.get(doc(db, "sheets", "sales", "rows", row.id)),
+      )),
+    ]);
+    if (matchingSnapshot.docs.some((row) => !expectedIds.has(row.id))) {
+      throw new Error("The Sales rows changed after this preview opened. Reopen the invoice before printing.");
+    }
+
+    rowSnapshots.forEach((snapshot, index) => {
+      const current = snapshot.data();
+      const source = sourceRows[index];
+      const currentSaleId = String(current?.cells?.[saleIdIndex] ?? "").trim();
+      if (!snapshot.exists()
+        || JSON.stringify(current.cells ?? []) !== JSON.stringify(source.cells)
+        || currentSaleId !== invoice.saleId
+        || (current.saleId && current.saleId !== invoice.saleId)) {
+        throw new Error("The Sales rows changed after this preview opened. Reopen the invoice before printing.");
+      }
+    });
+
+    if (!lockSnapshot.exists()) {
+      transaction.set(lockRef, {
+        saleId: invoice.saleId,
+        generatedBy: currentUser.email.trim().toLowerCase(),
+        generatedAt: serverTimestamp(),
+      });
+    }
+    rowSnapshots.forEach((snapshot) => {
+      const current = snapshot.data();
+      if (current.saleId !== invoice.saleId || current.invoiceLocked !== true) {
+        transaction.update(snapshot.ref, {
+          saleId: invoice.saleId,
+          invoiceLocked: true,
+        });
+      }
+    });
+  });
+}
+
 function openSalesInvoicePicker() {
   if (state.sheetId !== "sales") return;
   let invoices;
@@ -4070,6 +5095,7 @@ function openSalesInvoicePicker() {
   const originalTitle = document.title;
   let searchTerm = "";
   let selectedDate = "";
+  let selectedInvoice = null;
 
   const close = () => {
     backdrop.remove();
@@ -4088,7 +5114,7 @@ function openSalesInvoicePicker() {
     backdrop.innerHTML = `
       <section class="sales-invoice-dialog invoice-picker-dialog" role="dialog" aria-modal="true" aria-labelledby="sales-invoice-picker-title">
         <header class="sales-invoice-dialog-header">
-          <div><p class="eyebrow">SALES REGISTER</p><h2 id="sales-invoice-picker-title">Select a sale</h2><p>Each invoice includes all product rows with the same Sale ID.</p></div>
+          <div><p class="eyebrow">SALES REGISTER</p><h2 id="sales-invoice-picker-title">Select a sale</h2><p>Printing locks the sale against staff edits. The owner can still edit it.</p></div>
           <button class="icon-button" type="button" data-close-sales-invoice aria-label="Close invoice selection">×</button>
         </header>
         <div class="sales-invoice-picker-tools">
@@ -4107,7 +5133,7 @@ function openSalesInvoicePicker() {
                 <td>${escapeHtml(invoice.customer)}</td>
                 <td>${invoice.items.map((item) => escapeHtml(item.product)).join(", ")}</td>
                 <td class="numeric-cell">${escapeHtml(money(invoice.total))}</td>
-                <td><button class="button button-secondary" type="button" data-select-invoice="${index}">Select</button></td>
+                <td>${invoice.locked ? '<span class="pinned-row-label" title="Printed invoice; only the owner can edit this sale">Issued</span> ' : ""}<button class="button button-secondary" type="button" data-select-invoice="${index}">${invoice.locked ? "Reprint" : "Select"}</button></td>
               </tr>`).join("") : `<tr><td colspan="6" class="invoice-picker-empty">${escapeHtml(emptyMessage)}</td></tr>`}</tbody>
           </table>
         </div>
@@ -4151,6 +5177,7 @@ function openSalesInvoicePicker() {
     </article>`;
 
   const renderPreview = (invoice) => {
+    selectedInvoice = invoice;
     const safeId = invoice.saleId.replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "");
     document.title = `Invoice-${safeId || "Sales"}`;
     document.body.classList.add("printing-sales-invoice");
@@ -4171,7 +5198,7 @@ function openSalesInvoicePicker() {
       </section>`;
   };
 
-  backdrop.addEventListener("click", (event) => {
+  backdrop.addEventListener("click", async (event) => {
     if (event.target === backdrop) {
       close();
       return;
@@ -4184,11 +5211,25 @@ function openSalesInvoicePicker() {
       selectedDate = "";
       renderPicker();
     } else if (button.hasAttribute("data-back-to-sales-invoices")) {
+      selectedInvoice = null;
       document.body.classList.remove("printing-sales-invoice");
       document.title = originalTitle;
       renderPicker();
     } else if (button.hasAttribute("data-print-sales-invoice")) {
-      window.print();
+      if (!selectedInvoice) return;
+      button.disabled = true;
+      button.textContent = "Locking sale…";
+      try {
+        await lockSalesInvoice(selectedInvoice);
+        window.print();
+      } catch (error) {
+        showToast(`Could not lock and print the invoice: ${error.message}`, true);
+      } finally {
+        if (button.isConnected) {
+          button.disabled = false;
+          button.textContent = "Print / Save PDF";
+        }
+      }
     } else if (button.dataset.selectInvoice !== undefined) {
       const invoice = invoices[Number(button.dataset.selectInvoice)];
       if (invoice) renderPreview(invoice);
@@ -4549,7 +5590,11 @@ async function commitCreditUpdate(customer, amount, paymentChannel, reviewedPlan
       );
     }
     for (const [rowId, cells] of salesChanges) {
-      transaction.update(doc(db, "sheets", "sales", "rows", rowId), { cells, updatedAt: timestamp });
+      transaction.update(doc(db, "sheets", "sales", "rows", rowId), {
+        cells,
+        saleId: String(cells[salesIndexes.saleId] ?? "").trim(),
+        updatedAt: timestamp,
+      });
     }
     for (const [rowId, cells] of oldCreditChanges) {
       transaction.update(doc(db, "sheets", "old_credits", "rows", rowId), { cells, updatedAt: timestamp });
@@ -4749,7 +5794,12 @@ function renderTable() {
   const activeCreditRows = state.sheetId === "credits" && state.showActiveCreditsOnly
     ? filtered.filter((row) => row.cells?.[creditStatusIndex] === "Active")
     : filtered;
-  const sourceRows = state.sheetId === "credits" ? activeCreditRows : filtered;
+  const creditBalanceIndex = state.sheetId === "credits"
+    ? state.headers.findIndex((header) => normalizedHeader(header) === "total credit")
+    : -1;
+  const sourceRows = state.sheetId === "credits"
+    ? sortCreditRowsByAmount(activeCreditRows, creditBalanceIndex, state.creditSortOrder)
+    : filtered;
   const dateIndex = registerDateColumnIndex(state.sheetId, state.headers);
   const dateFilteredRows = DATE_FILTER_SHEET_IDS.has(state.sheetId)
     ? filterRowsByDateRange(sourceRows, dateIndex, state.dateFrom, state.dateTo)
@@ -4829,6 +5879,8 @@ function renderTable() {
     <table class="data-table"><colgroup><col style="width:40px">${columnWidths.map((width) => `<col style="width:${width}px">`).join("")}<col style="width:100px"></colgroup><thead><tr><th class="row-number">#</th>${state.headers.map((header) => `<th>${escapeHtml(header || "Column")}</th>`).join("")}<th class="actions-heading"></th></tr></thead>
       <tbody>${pageRows.length ? pageRows.map((row, rowIndex) => {
         const isPinned = state.sheetId === "product_master" && row.id === state.pinnedProductRowId;
+        const isSalesPrerequisitePlaceholder = row.salesPrerequisitePlaceholder === true;
+        const isInvoicedSale = state.sheetId === "sales" && !state.isOwner && row.invoiceLocked === true;
         const isComputedCredit = state.sheetId === "credits";
         const isComputedStatistics = state.sheetId === "Satistics";
         const isTransportManagedExpense = state.sheetId === "expenses"
@@ -4850,6 +5902,8 @@ function renderTable() {
             : "";
         const actions = isPinned
           ? `<span class="pinned-row-label" title="Closing Stock total; fixed at the bottom">Fixed</span>`
+          : isSalesPrerequisitePlaceholder
+            ? `<span class="pinned-row-label" title="Zero-quantity placeholder created to satisfy the previous-day Sales check">Placeholder</span>`
           : isComputedCredit
             ? `<span class="pinned-row-label" title="Calculated from Customer Master, Sales, and Old Credits">Live</span>`
           : isComputedStatistics
@@ -4858,6 +5912,8 @@ function renderTable() {
             ? `<button class="managed-row-action" type="button" title="Update this expense from the Transport register">Transport-managed</button>`
           : isPayrollManagedExpense
             ? `<button class="managed-row-action" type="button" title="Update this expense from Staff & Attendance">Payroll-managed</button>`
+            : isInvoicedSale
+              ? `<span class="pinned-row-label" title="Invoice printed; only the owner can edit this sale">Invoiced</span>`
             : rowFrozen
               ? `<span class="pinned-row-label" title="This row is frozen">Frozen</span>`
               : `<button class="edit-row" title="Edit row" aria-label="Edit row">Edit</button><button class="delete-row" title="Delete row" aria-label="Delete row">×</button>`;
@@ -4931,6 +5987,10 @@ async function openRowEditor(rowId = "") {
   const sheetName = state.sheetName;
   const headers = [...state.headers];
   const existingRow = rowId ? state.rows.find((row) => row.id === rowId) : null;
+  if (sheetId === "sales" && existingRow?.invoiceLocked === true && !state.isOwner) {
+    showToast("This sale has an issued invoice and can only be edited by the owner.", true);
+    return;
+  }
   if (existingRow) {
     const recordDate = String(existingRow.recordDate ?? "") || registerRecordDate(headers, existingRow.cells ?? []);
     if (isRegisterRowFrozen({
@@ -5013,6 +6073,7 @@ async function openRowEditor(rowId = "") {
         <p>Changes are saved to Firestore.</p>
       </header>
       <form id="row-editor-form">
+        ${sheetId === "sales" && !existingRow ? '<div id="sales-prerequisite-alert" class="sales-prerequisite-alert" role="status" hidden></div>' : ""}
         <div class="row-editor-fields">
           ${headers.map((header, index) => {
             const label = String(header || `Column ${index + 1}`);
@@ -5275,6 +6336,7 @@ async function openRowEditor(rowId = "") {
   document.body.append(backdrop);
 
   const form = backdrop.querySelector("#row-editor-form");
+  const salesPrerequisiteAlert = form.querySelector("#sales-prerequisite-alert");
   const close = () => {
     document.removeEventListener("keydown", handleKey);
     backdrop.remove();
@@ -5287,6 +6349,47 @@ async function openRowEditor(rowId = "") {
   backdrop.addEventListener("click", (event) => {
     if (event.target === backdrop) close();
   });
+  const showSalesPrerequisiteAlert = (prerequisite, error = "") => {
+    if (!salesPrerequisiteAlert) return;
+    const missingLabels = [
+      prerequisite?.missing.production ? "Production" : "",
+      prerequisite?.missing.materialUsage ? "Material Usage" : "",
+    ].filter(Boolean);
+    salesPrerequisiteAlert.hidden = false;
+    salesPrerequisiteAlert.innerHTML = error
+      ? `<p>Could not verify the previous day’s Production and Material Usage records: ${escapeHtml(error)}</p>`
+      : `<p>Yesterday’s ${missingLabels.join(" and ")} ${missingLabels.length === 1 ? "has" : "have"} not been entered for ${escapeHtml(prerequisite.date)}. Please add them before entering sales for this date.</p>
+        <button class="button button-secondary" type="button" data-create-sales-prerequisites>Create missing zero-quantity records</button>`;
+    const createButton = salesPrerequisiteAlert.querySelector("[data-create-sales-prerequisites]");
+    createButton?.addEventListener("click", async () => {
+      const saveButton = form.querySelector('[type="submit"]');
+      createButton.disabled = true;
+      saveButton.disabled = true;
+      saveButton.textContent = "Creating zero records…";
+      try {
+        const saleDate = form.querySelector(`[data-column="${saleIndexes.saleDate}"]`).value;
+        await createMissingSalesPrerequisites(saleDate);
+        if (!form.isConnected) return;
+        salesPrerequisiteAlert.hidden = true;
+        saveButton.disabled = false;
+        saveButton.textContent = "Save entry";
+        form.requestSubmit();
+      } catch (createError) {
+        if (form.isConnected) {
+          saveButton.disabled = false;
+          saveButton.textContent = "Save entry";
+          showSalesPrerequisiteAlert(null, createError.message);
+        }
+      } finally {
+        if (createButton.isConnected) createButton.disabled = false;
+      }
+    });
+  };
+  if (saleIndexes?.saleDate >= 0 && salesPrerequisiteAlert) {
+    const saleDateField = form.querySelector(`[data-column="${saleIndexes.saleDate}"]`);
+    saleDateField.addEventListener("input", () => { salesPrerequisiteAlert.hidden = true; });
+    saleDateField.addEventListener("change", () => { salesPrerequisiteAlert.hidden = true; });
+  }
   if (purchaseIndexes || materialUsageIndexes) {
     const materialIndex = purchaseIndexes?.material ?? materialUsageIndexes?.material;
     const categoryIndex = purchaseIndexes?.category ?? materialUsageIndexes?.category;
@@ -5457,6 +6560,24 @@ async function openRowEditor(rowId = "") {
       showToast(`This register is frozen through ${currentFreezeDate(sheetId)}. This record date cannot be added or changed.`, true);
       return;
     }
+    if (sheetId === "sales" && !existingRow && saleIndexes?.saleDate >= 0) {
+      saveButton.disabled = true;
+      saveButton.textContent = "Checking previous day…";
+      try {
+        const prerequisite = await loadSalesPrerequisites(cells[saleIndexes.saleDate]);
+        if (prerequisite.missing.production || prerequisite.missing.materialUsage) {
+          showSalesPrerequisiteAlert(prerequisite);
+          saveButton.disabled = false;
+          saveButton.textContent = "Save entry";
+          return;
+        }
+      } catch (error) {
+        showSalesPrerequisiteAlert(null, error.message);
+        saveButton.disabled = false;
+        saveButton.textContent = "Save entry";
+        return;
+      }
+    }
     saveButton.disabled = true;
     saveButton.textContent = "Saving…";
     let entrySaved = false;
@@ -5473,6 +6594,13 @@ async function openRowEditor(rowId = "") {
         recordDate,
         updatedAt: new Date().toISOString(),
       };
+      if (state.sheetId === "sales" && saleIndexes?.saleId >= 0) {
+        row.saleId = String(cells[saleIndexes.saleId] ?? "").trim();
+        const lockSnapshot = row.saleId
+          ? await getDoc(doc(db, "invoice_locks", row.saleId))
+          : null;
+        row.invoiceLocked = lockSnapshot?.exists() === true;
+      }
       if (existingRow) {
         await setDoc(doc(db, "sheets", state.sheetId, "rows", existingRow.id), row, { merge: true });
         entrySaved = true;
@@ -5515,6 +6643,10 @@ async function deleteRow(rowId) {
     return;
   }
   const deletedRow = state.rows.find((row) => row.id === rowId);
+  if (state.sheetId === "sales" && deletedRow?.invoiceLocked === true && !state.isOwner) {
+    showToast("This sale has an issued invoice and can only be deleted by the owner.", true);
+    return;
+  }
   if (deletedRow) {
     const recordDate = String(deletedRow.recordDate ?? "") || registerRecordDate(state.headers, deletedRow.cells ?? []);
     if (isRegisterRowFrozen({
@@ -5802,12 +6934,15 @@ async function importWorkbook(event) {
     }
     let importedCount = 0;
     for (const sheet of selectedSheets) {
+      const saleIdIndex = sheet.id === "sales" ? salesColumnIndices(sheet.headers).saleId : -1;
       for (let offset = 0; offset < sheet.rows.length; offset += 400) {
         const batch = writeBatch(db);
         const slice = sheet.rows.slice(offset, offset + 400);
         slice.forEach((cells, index) => {
           const rowRef = doc(collection(db, "sheets", sheet.id, "rows"));
-          batch.set(rowRef, { cells, order: offset + index, updatedAt: new Date().toISOString() });
+          const row = { cells, order: offset + index, updatedAt: new Date().toISOString() };
+          if (saleIdIndex >= 0) row.saleId = String(cells[saleIdIndex] ?? "").trim();
+          batch.set(rowRef, row);
         });
         await batch.commit();
         importedCount += slice.length;
